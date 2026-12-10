@@ -1,0 +1,6 @@
+# 统一按文本处理，仓库内保存 LF，检出时按平台转换
+* text=auto
+
+*.png binary
+*.jpg binary
+*.ico binary

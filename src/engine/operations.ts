@@ -1,0 +1,1183 @@
+import { formatCall, formatValueList, operationMeta, quote, QUEUE_KIND_LABELS } from './format';
+import { findEdge, MAX_GRAPH_EDGES, MAX_GRAPH_NODES } from './graph';
+import { MAX_CIRCULAR_CAPACITY, MIN_CIRCULAR_CAPACITY, queueSlotOf } from './queue';
+import {
+  buildFrameSteps,
+  describePlan,
+  hasPendingSteps,
+  nextPendingIndex,
+  normalizePlan,
+  validateRecursionPlan,
+} from './recursionPlan';
+import { DEFAULT_QUEUE_CAPACITY } from './scene';
+import {
+  buildTreeFromLevelOrder,
+  defaultNodeName,
+  depthOf,
+  describeTreeNode,
+  findFirstEmptySlot,
+  MAX_TREE_DEPTH,
+  MAX_TREE_NODES,
+  parseLevelOrder,
+  treeMap,
+} from './tree';
+import type {
+  CallFrame,
+  MatrixCell,
+  GraphEdge,
+  GraphNode,
+  Operation,
+  OperationResult,
+  QueueKind,
+  RecursionPlan,
+  Scene,
+  TreeNode,
+  ValueItem,
+} from './types';
+
+export const MAX_VALUE_LENGTH = 24;
+export const MAX_ARRAY_ITEMS = 40;
+export const MAX_ARRAY_CAPACITY = 40;
+export const MAX_STACK_ITEMS = 40;
+export const MAX_QUEUE_ITEMS = 40;
+export const MAX_FUNCTION_NAME_LENGTH = 40;
+export const MAX_ARG_LENGTH = 32;
+export const MAX_ARGS = 8;
+export const MAX_NOTE_LENGTH = 200;
+export const MAX_CALL_DEPTH = 200;
+
+const QUEUE_KINDS: ReadonlySet<string> = new Set<QueueKind>(['simple', 'deque', 'circular']);
+
+function fail(error: string): OperationResult {
+  return { ok: false, error };
+}
+
+function success(scene: Scene): OperationResult {
+  return { ok: true, scene };
+}
+
+/** 支持英文/中文逗号、空格、顿号分隔。 */
+export function parseListInput(raw: string): string[] {
+  return raw
+    .split(/[\s,，、/]+/u)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+function validateValue(raw: string, label = '元素值'): string | null {
+  const value = raw.trim();
+  if (!value) return `${label}不能为空`;
+  if (Array.from(value).length > MAX_VALUE_LENGTH) {
+    return `${label}最多 ${MAX_VALUE_LENGTH} 个字符`;
+  }
+  return null;
+}
+
+function validateIndex(index: number, length: number, allowEnd: boolean): string | null {
+  if (!Number.isInteger(index)) return '请输入有效的整数索引';
+  if (index < 0) return '索引不能为负数';
+  if (length === 0) {
+    return allowEnd ? '数组为空，只能在索引 0 处插入' : '数组为空，没有可操作的索引';
+  }
+  const max = allowEnd ? length : length - 1;
+  if (index > max) {
+    return allowEnd
+      ? `插入位置需在 0 到 ${length} 之间`
+      : `索引超出范围（当前为 0 到 ${length - 1}）`;
+  }
+  return null;
+}
+
+function validateCapacity(capacity: number): string | null {
+  if (!Number.isInteger(capacity)) return '请输入有效的整数容量';
+  if (capacity < 1) return '容量至少为 1';
+  if (capacity > MAX_ARRAY_CAPACITY) return `容量最多为 ${MAX_ARRAY_CAPACITY}`;
+  return null;
+}
+
+/** 二维数组：按行优先存储，下标 = 行 × 列数 + 列。 */
+export const MAX_MATRIX_ROWS = 12;
+export const MAX_MATRIX_COLS = 12;
+export const MATRIX_BASE_ADDRESS = 1000;
+export const MATRIX_UNIT = 4;
+
+export function matrixAddress(row: number, col: number, cols: number): number {
+  return MATRIX_BASE_ADDRESS + (row * cols + col) * MATRIX_UNIT;
+}
+
+function validateMatrixSize(rows: number, cols: number): string | null {
+  if (!Number.isInteger(rows) || !Number.isInteger(cols)) return '行数和列数必须是整数';
+  if (rows < 1 || cols < 1) return '行数和列数至少为 1';
+  if (rows > MAX_MATRIX_ROWS) return `行数最多 ${MAX_MATRIX_ROWS}`;
+  if (cols > MAX_MATRIX_COLS) return `列数最多 ${MAX_MATRIX_COLS}`;
+  return null;
+}
+
+function validateMatrixCell(row: number, col: number, rows: number, cols: number): string | null {
+  if (!Number.isInteger(row) || !Number.isInteger(col)) return '行号和列号必须是整数';
+  if (row < 0 || row >= rows) return `行号需在 0 到 ${rows - 1} 之间`;
+  if (col < 0 || col >= cols) return `列号需在 0 到 ${cols - 1} 之间`;
+  return null;
+}
+
+function cellLabel(row: number, col: number): string {
+  return `a[${row}][${col}]`;
+}
+
+function arrayHighlight(ids: readonly string[]): Scene['highlight'] {
+  return ids.length > 0 ? { area: 'array', ids } : null;
+}
+
+function fullArrayMessage(scene: Scene): string {
+  return `数组已满（${scene.array.length} / ${scene.arrayCapacity}），请先删除元素或扩大容量`;
+}
+
+/** 递归帧里「下一步要做什么」的一句话说明。 */
+function nextStepHint(frame: CallFrame): string {
+  const index = nextPendingIndex(frame);
+  const step = index >= 0 ? frame.steps?.[index] : undefined;
+  if (!step) return '这一层的步骤都做完了，下一步执行返回。';
+  return step.kind === 'call'
+    ? `下一步：执行 ${step.label}，会压入新的一层。`
+    : `下一步：执行 ${step.label}（代码块执行完就结束，不占调用栈）。`;
+}
+
+/** 第几次调用 / 第几层，用于说明文字。 */
+function frameName(frame: CallFrame): string {
+  return frame.ordinal === undefined ? formatCall(frame) : `第 ${frame.ordinal} 次调用`;
+}
+
+/** 弹出栈顶帧：记录返回值，把父帧里正在执行的那次递归调用标记为已完成。 */
+function popFrame(
+  scene: Scene,
+  top: CallFrame,
+  value: string | null,
+  reason: { readonly phrase: string; readonly log: string },
+  operationType: 'recursion:step' | 'recursion:end' | 'recursion:return',
+): OperationResult {
+  const rest = scene.callStack.slice(0, -1);
+  const parent = rest[rest.length - 1];
+  let callStack = rest;
+  if (parent?.steps) {
+    const activeIndex = parent.steps.findIndex((step) => step.status === 'active');
+    if (activeIndex >= 0) {
+      const steps = parent.steps.map((step, index) =>
+        index === activeIndex ? { ...step, status: 'done' as const, returnValue: value } : step,
+      );
+      callStack = [...rest.slice(0, -1), { ...parent, steps }];
+    }
+  }
+
+  const outcome = value === null ? '没有返回值' : `返回值 ${quote(value)}`;
+  const pending = (top.steps ?? []).filter((step) => step.status === 'pending').length;
+  const skipped = pending > 0 ? `（跳过剩下 ${pending} 个步骤）` : '';
+  const record =
+    top.ordinal === undefined
+      ? `记录：${formatCall(top)} → ${outcome}。`
+      : `记录：第 ${top.ordinal} 次调用（深度 ${top.depth}）→ ${outcome}。`;
+  const tail = parent
+    ? `${frameName(top)}出栈，回到${frameName(parent)}。${nextStepHint(parent)}`
+    : '调用栈已清空，递归结束。';
+
+  return success({
+    ...scene,
+    callStack,
+    returnLog: [
+      ...scene.returnLog,
+      {
+        frameId: top.id,
+        ordinal: top.ordinal ?? null,
+        depth: top.depth,
+        fn: top.fn,
+        value,
+        reason: reason.log,
+      },
+    ],
+    highlight: parent ? { area: 'call', ids: [parent.id], note: '返回后继续执行' } : null,
+    operation: operationMeta(operationType),
+    description: `${frameName(top)}${reason.phrase}${skipped}，${outcome}。${record}${tail}`,
+    callReturn: { frameId: top.id, fn: top.fn, value },
+  });
+}
+
+export function applyOperation(scene: Scene, op: Operation): OperationResult {
+  switch (op.type) {
+    case 'array:set': {
+      const values = parseListInput(op.values);
+      if (values.length === 0) {
+        return fail('请输入至少一个元素，可用逗号或空格分隔');
+      }
+      if (values.length > MAX_ARRAY_ITEMS) {
+        return fail(`一次最多设置 ${MAX_ARRAY_ITEMS} 个元素`);
+      }
+      for (const value of values) {
+        const error = validateValue(value);
+        if (error) return fail(error);
+      }
+      let capacity = Math.max(scene.arrayCapacity, values.length);
+      if (op.capacity !== undefined) {
+        const capacityError = validateCapacity(op.capacity);
+        if (capacityError) return fail(capacityError);
+        if (op.capacity < values.length) {
+          return fail(`容量不能小于元素个数 ${values.length}`);
+        }
+        capacity = op.capacity;
+      }
+      let seq = scene.seq;
+      const array: ValueItem[] = values.map((value) => {
+        const item = { id: `a${seq}`, value };
+        seq += 1;
+        return item;
+      });
+      return success({
+        ...scene,
+        seq,
+        array,
+        arrayCapacity: capacity,
+        highlight: null,
+        operation: operationMeta('array:set'),
+        description: `设置数组为 ${formatValueList(values)}，共 ${array.length} 个元素，容量 ${capacity}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'array:capacity': {
+      const error = validateCapacity(op.capacity);
+      if (error) return fail(error);
+      if (op.capacity < scene.array.length) {
+        return fail(`容量不能小于当前元素个数 ${scene.array.length}`);
+      }
+      if (op.capacity === scene.arrayCapacity) return fail('容量没有变化');
+      const direction = op.capacity > scene.arrayCapacity ? '扩大' : '缩小';
+      return success({
+        ...scene,
+        arrayCapacity: op.capacity,
+        highlight: null,
+        operation: operationMeta('array:capacity'),
+        description: `把数组容量从 ${scene.arrayCapacity} ${direction}到 ${op.capacity}，当前 ${scene.array.length} 个元素。`,
+        callReturn: null,
+      });
+    }
+
+    case 'array:append': {
+      const valueError = validateValue(op.value);
+      if (valueError) return fail(valueError);
+      if (scene.array.length >= scene.arrayCapacity) return fail(fullArrayMessage(scene));
+      const value = op.value.trim();
+      const item: ValueItem = { id: `a${scene.seq}`, value };
+      const array = [...scene.array, item];
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        array,
+        highlight: arrayHighlight([item.id]),
+        operation: operationMeta('array:append'),
+        description: `在末尾（索引 ${array.length - 1}）追加元素 ${quote(value)}，数组长度变为 ${array.length} / 容量 ${scene.arrayCapacity}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'array:insert': {
+      const error = validateIndex(op.index, scene.array.length, true);
+      if (error) return fail(error);
+      const valueError = validateValue(op.value);
+      if (valueError) return fail(valueError);
+      if (scene.array.length >= scene.arrayCapacity) return fail(fullArrayMessage(scene));
+      const value = op.value.trim();
+      const item: ValueItem = { id: `a${scene.seq}`, value };
+      const array = [
+        ...scene.array.slice(0, op.index),
+        item,
+        ...scene.array.slice(op.index),
+      ];
+      const shifted = scene.array.length - op.index;
+      const detail =
+        shifted > 0
+          ? `容量检查通过（${scene.array.length} / ${scene.arrayCapacity}），把索引 ${op.index} 之后的 ${shifted} 个元素整体右移一格`
+          : `容量检查通过（${scene.array.length} / ${scene.arrayCapacity}），直接在末尾放入`;
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        array,
+        highlight: arrayHighlight([item.id]),
+        operation: operationMeta('array:insert'),
+        description: `在索引 ${op.index} 处插入元素 ${quote(value)}：${detail}，数组长度变为 ${array.length}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'array:delete': {
+      const error = validateIndex(op.index, scene.array.length, false);
+      if (error) return fail(error);
+      const removed = scene.array[op.index];
+      if (!removed) return fail('索引超出范围');
+      const array = scene.array.filter((_, index) => index !== op.index);
+      const shifted = array.length - op.index;
+      return success({
+        ...scene,
+        array,
+        highlight: null,
+        operation: operationMeta('array:delete'),
+        description:
+          shifted > 0
+            ? `删除索引 ${op.index} 处的元素 ${quote(removed.value)}，后面的 ${shifted} 个元素依次左移一格，数组长度变为 ${array.length}。`
+            : `删除索引 ${op.index} 处的元素 ${quote(removed.value)}，数组长度变为 ${array.length}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'array:update': {
+      const error = validateIndex(op.index, scene.array.length, false);
+      if (error) return fail(error);
+      const valueError = validateValue(op.value);
+      if (valueError) return fail(valueError);
+      const current = scene.array[op.index];
+      if (!current) return fail('索引超出范围');
+      const value = op.value.trim();
+      const array = scene.array.map((item, index) =>
+        index === op.index ? { ...item, value } : item,
+      );
+      return success({
+        ...scene,
+        array,
+        highlight: arrayHighlight([current.id]),
+        operation: operationMeta('array:update'),
+        description: `把索引 ${op.index} 处的元素 ${quote(current.value)} 修改为 ${quote(value)}，位置保持不变。`,
+        callReturn: null,
+      });
+    }
+
+    case 'array:swap': {
+      const errorI = validateIndex(op.i, scene.array.length, false);
+      if (errorI) return fail(errorI);
+      const errorJ = validateIndex(op.j, scene.array.length, false);
+      if (errorJ) return fail(errorJ);
+      if (op.i === op.j) return fail('两个索引相同，无需交换');
+      const a = scene.array[op.i];
+      const b = scene.array[op.j];
+      if (!a || !b) return fail('索引超出范围');
+      const array = scene.array.map((item, index) => {
+        if (index === op.i) return b;
+        if (index === op.j) return a;
+        return item;
+      });
+      return success({
+        ...scene,
+        array,
+        highlight: arrayHighlight([a.id, b.id]),
+        operation: operationMeta('array:swap'),
+        description: `交换索引 ${op.i}（${quote(a.value)}）与索引 ${op.j}（${quote(b.value)}）：先把两个元素抬出数组，再移动到对方的位置。`,
+        callReturn: null,
+      });
+    }
+
+    case 'matrix:set': {
+      const sizeError = validateMatrixSize(op.rows, op.cols);
+      if (sizeError) return fail(sizeError);
+      const values = parseListInput(op.values);
+      const total = op.rows * op.cols;
+      if (values.length > total) {
+        return fail(`${op.rows} 行 × ${op.cols} 列最多 ${total} 个值`);
+      }
+      for (const value of values) {
+        if (Array.from(value).length > MAX_VALUE_LENGTH) {
+          return fail(`每个值最多 ${MAX_VALUE_LENGTH} 个字符`);
+        }
+      }
+      let seq = scene.seq;
+      const matrix: MatrixCell[] = Array.from({ length: total }, (_, index) => ({
+        id: `m${seq++}`,
+        value: values[index] ?? '',
+      }));
+      return success({
+        ...scene,
+        seq,
+        matrixRows: op.rows,
+        matrixCols: op.cols,
+        matrix,
+        highlight: null,
+        operation: operationMeta('matrix:set'),
+        description: `把二维数组设为 ${op.rows} 行 × ${op.cols} 列，共 ${total} 格。按行存储：${cellLabel(0, 0)} 的地址是 ${matrixAddress(0, 0, op.cols)}，${cellLabel(1, 0)} 的地址是 ${matrixAddress(1, 0, op.cols)}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'matrix:update': {
+      if (scene.matrixRows === 0 || scene.matrixCols === 0) return fail('数组还是空的，请先设置行列');
+      const cellError = validateMatrixCell(op.row, op.col, scene.matrixRows, scene.matrixCols);
+      if (cellError) return fail(cellError);
+      const value = op.value.trim();
+      if (!value) return fail('单元格的值不能为空');
+      if (Array.from(value).length > MAX_VALUE_LENGTH) {
+        return fail(`单元格的值最多 ${MAX_VALUE_LENGTH} 个字符`);
+      }
+      const index = op.row * scene.matrixCols + op.col;
+      const target = scene.matrix[index];
+      if (!target) return fail('单元格不存在');
+      const matrix = scene.matrix.map((cell, position) =>
+        position === index ? { ...cell, value } : cell,
+      );
+      return success({
+        ...scene,
+        matrix,
+        highlight: { area: 'matrix', ids: [target.id] },
+        operation: operationMeta('matrix:update'),
+        description: `把 ${cellLabel(op.row, op.col)} 从 ${quote(target.value || '空')} 改成 ${quote(value)}：还是同一格，地址 ${matrixAddress(op.row, op.col, scene.matrixCols)} 不变。`,
+        callReturn: null,
+      });
+    }
+
+    case 'matrix:insertRow': {
+      if (scene.matrixRows === 0) return fail('数组还是空的，请先设置行列');
+      if (!Number.isInteger(op.row) || op.row < 0 || op.row > scene.matrixRows) {
+        return fail(`插入位置需在 0 到 ${scene.matrixRows} 之间`);
+      }
+      if (scene.matrixRows >= MAX_MATRIX_ROWS) return fail(`行数最多 ${MAX_MATRIX_ROWS}`);
+      let seq = scene.seq;
+      const fresh: MatrixCell[] = Array.from({ length: scene.matrixCols }, () => ({
+        id: `m${seq++}`,
+        value: '',
+      }));
+      const at = op.row * scene.matrixCols;
+      const matrix = [...scene.matrix.slice(0, at), ...fresh, ...scene.matrix.slice(at)];
+      const rows = scene.matrixRows + 1;
+      return success({
+        ...scene,
+        seq,
+        matrixRows: rows,
+        matrix,
+        highlight: { area: 'matrix', ids: fresh.map((cell) => cell.id) },
+        operation: operationMeta('matrix:insertRow'),
+        description: `在第 ${op.row} 行前插入一行（${scene.matrixCols} 格），原来的第 ${op.row} 行及之后的行整体下移一行；现在共 ${rows} 行。`,
+        callReturn: null,
+      });
+    }
+
+    case 'matrix:deleteRow': {
+      if (scene.matrixRows === 0) return fail('数组还是空的，请先设置行列');
+      if (scene.matrixRows <= 1) return fail('至少保留一行');
+      if (!Number.isInteger(op.row) || op.row < 0 || op.row >= scene.matrixRows) {
+        return fail(`行号需在 0 到 ${scene.matrixRows - 1} 之间`);
+      }
+      const at = op.row * scene.matrixCols;
+      const matrix = [
+        ...scene.matrix.slice(0, at),
+        ...scene.matrix.slice(at + scene.matrixCols),
+      ];
+      const rows = scene.matrixRows - 1;
+      return success({
+        ...scene,
+        matrixRows: rows,
+        matrix,
+        highlight: null,
+        operation: operationMeta('matrix:deleteRow'),
+        description: `删除第 ${op.row} 行（${scene.matrixCols} 格），后面的行整体上移一行；现在共 ${rows} 行。`,
+        callReturn: null,
+      });
+    }
+
+    case 'matrix:insertCol': {
+      if (scene.matrixCols === 0) return fail('数组还是空的，请先设置行列');
+      if (!Number.isInteger(op.col) || op.col < 0 || op.col > scene.matrixCols) {
+        return fail(`插入位置需在 0 到 ${scene.matrixCols} 之间`);
+      }
+      if (scene.matrixCols >= MAX_MATRIX_COLS) return fail(`列数最多 ${MAX_MATRIX_COLS}`);
+      let seq = scene.seq;
+      const matrix: MatrixCell[] = [];
+      const freshIds: string[] = [];
+      for (let row = 0; row < scene.matrixRows; row += 1) {
+        const base = row * scene.matrixCols;
+        const rowCells = scene.matrix.slice(base, base + scene.matrixCols);
+        const fresh: MatrixCell = { id: `m${seq++}`, value: '' };
+        freshIds.push(fresh.id);
+        matrix.push(
+          ...rowCells.slice(0, op.col),
+          fresh,
+          ...rowCells.slice(op.col),
+        );
+      }
+      const cols = scene.matrixCols + 1;
+      return success({
+        ...scene,
+        seq,
+        matrixCols: cols,
+        matrix,
+        highlight: { area: 'matrix', ids: freshIds },
+        operation: operationMeta('matrix:insertCol'),
+        description: `在第 ${op.col} 列前插入一列（${scene.matrixRows} 格），原来的第 ${op.col} 列及之后整体右移一列；现在共 ${cols} 列。`,
+        callReturn: null,
+      });
+    }
+
+    case 'matrix:deleteCol': {
+      if (scene.matrixCols === 0) return fail('数组还是空的，请先设置行列');
+      if (scene.matrixCols <= 1) return fail('至少保留一列');
+      if (!Number.isInteger(op.col) || op.col < 0 || op.col >= scene.matrixCols) {
+        return fail(`列号需在 0 到 ${scene.matrixCols - 1} 之间`);
+      }
+      const matrix: MatrixCell[] = [];
+      for (let row = 0; row < scene.matrixRows; row += 1) {
+        const base = row * scene.matrixCols;
+        const rowCells = scene.matrix.slice(base, base + scene.matrixCols);
+        matrix.push(...rowCells.filter((_, index) => index !== op.col));
+      }
+      const cols = scene.matrixCols - 1;
+      return success({
+        ...scene,
+        matrixCols: cols,
+        matrix,
+        highlight: null,
+        operation: operationMeta('matrix:deleteCol'),
+        description: `删除第 ${op.col} 列（${scene.matrixRows} 格），后面的列整体左移一列；现在共 ${cols} 列。`,
+        callReturn: null,
+      });
+    }
+
+    case 'stack:push': {
+      const valueError = validateValue(op.value);
+      if (valueError) return fail(valueError);
+      if (scene.stack.length >= MAX_STACK_ITEMS) {
+        return fail(`栈最多支持 ${MAX_STACK_ITEMS} 个元素`);
+      }
+      const value = op.value.trim();
+      const item: ValueItem = { id: `s${scene.seq}`, value };
+      const stack = [...scene.stack, item];
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        stack,
+        highlight: { area: 'stack', ids: [item.id] },
+        operation: operationMeta('stack:push'),
+        description: `把元素 ${quote(value)} 压入栈顶，栈深度变为 ${stack.length}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'stack:pop': {
+      const top = scene.stack[scene.stack.length - 1];
+      if (!top) return fail('栈为空，无法执行 pop');
+      const stack = scene.stack.slice(0, -1);
+      return success({
+        ...scene,
+        stack,
+        highlight: null,
+        operation: operationMeta('stack:pop'),
+        description: `弹出栈顶元素 ${quote(top.value)}，栈深度变为 ${stack.length}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'stack:peek': {
+      const top = scene.stack[scene.stack.length - 1];
+      if (!top) return fail('栈为空，无法执行 peek');
+      return success({
+        ...scene,
+        highlight: { area: 'stack', ids: [top.id], note: '栈顶元素' },
+        operation: operationMeta('stack:peek'),
+        description: `查看栈顶元素 ${quote(top.value)}，栈内容保持不变。`,
+        callReturn: null,
+      });
+    }
+
+    case 'queue:configure': {
+      if (!QUEUE_KINDS.has(op.kind)) return fail('未知的队列类型');
+      let capacity = scene.queueCapacity;
+      if (op.kind === 'circular') {
+        const wanted =
+          op.capacity ??
+          Math.max(scene.queueCapacity, scene.queue.length, DEFAULT_QUEUE_CAPACITY);
+        if (!Number.isInteger(wanted)) return fail('请输入有效的整数容量');
+        if (wanted < MIN_CIRCULAR_CAPACITY || wanted > MAX_CIRCULAR_CAPACITY) {
+          return fail(`循环队列容量需在 ${MIN_CIRCULAR_CAPACITY} 到 ${MAX_CIRCULAR_CAPACITY} 之间`);
+        }
+        if (wanted < scene.queue.length) {
+          return fail(`容量不能小于当前队列长度 ${scene.queue.length}`);
+        }
+        capacity = wanted;
+      }
+      if (op.kind === scene.queueKind && capacity === scene.queueCapacity) {
+        return fail('队列类型没有变化');
+      }
+      const label = QUEUE_KIND_LABELS[op.kind];
+      const description =
+        op.kind === 'circular'
+          ? `切换为${label}，容量 ${capacity}，队首回到槽位 0。`
+          : op.kind === 'deque'
+            ? `切换为${label}：队首和队尾都可以入队、出队。`
+            : `切换为${label}：只能从队尾入队、从队首出队。`;
+      return success({
+        ...scene,
+        queueKind: op.kind,
+        queueCapacity: capacity,
+        queueHead: 0,
+        highlight: null,
+        operation: operationMeta('queue:configure'),
+        description,
+        callReturn: null,
+      });
+    }
+
+    case 'queue:enqueue': {
+      const valueError = validateValue(op.value);
+      if (valueError) return fail(valueError);
+      const circular = scene.queueKind === 'circular';
+      if (circular && scene.queue.length >= scene.queueCapacity) {
+        return fail(`循环队列已满（${scene.queue.length} / ${scene.queueCapacity}），请先出队`);
+      }
+      if (!circular && scene.queue.length >= MAX_QUEUE_ITEMS) {
+        return fail(`队列最多支持 ${MAX_QUEUE_ITEMS} 个元素`);
+      }
+      const value = op.value.trim();
+      const item: ValueItem = { id: `q${scene.seq}`, value };
+      const queue = [...scene.queue, item];
+      const slot = queueSlotOf(
+        scene.queueKind,
+        scene.queueCapacity,
+        scene.queueHead,
+        queue.length - 1,
+      );
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        queue,
+        highlight: { area: 'queue', ids: [item.id] },
+        operation: operationMeta('queue:enqueue'),
+        description: circular
+          ? `把元素 ${quote(value)} 加入队尾（槽位 ${slot}），队列长度变为 ${queue.length} / 容量 ${scene.queueCapacity}。`
+          : `把元素 ${quote(value)} 加入队尾，队列长度变为 ${queue.length}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'queue:dequeue': {
+      const front = scene.queue[0];
+      if (!front) return fail('队列为空，无法执行 dequeue');
+      const queue = scene.queue.slice(1);
+      const circular = scene.queueKind === 'circular';
+      const head = circular
+        ? queue.length === 0
+          ? 0
+          : (scene.queueHead + 1) % scene.queueCapacity
+        : 0;
+      return success({
+        ...scene,
+        queue,
+        queueHead: head,
+        highlight: null,
+        operation: operationMeta('queue:dequeue'),
+        description: circular
+          ? `从队首（槽位 ${scene.queueHead}）移除元素 ${quote(front.value)}，队首移动到槽位 ${head}，队列长度变为 ${queue.length} / 容量 ${scene.queueCapacity}。`
+          : `从队首移除元素 ${quote(front.value)}，队列长度变为 ${queue.length}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'queue:pushFront': {
+      if (scene.queueKind !== 'deque') {
+        return fail('只有双向队列支持队首入队，请先切换队列类型');
+      }
+      const valueError = validateValue(op.value);
+      if (valueError) return fail(valueError);
+      if (scene.queue.length >= MAX_QUEUE_ITEMS) {
+        return fail(`队列最多支持 ${MAX_QUEUE_ITEMS} 个元素`);
+      }
+      const value = op.value.trim();
+      const item: ValueItem = { id: `q${scene.seq}`, value };
+      const queue = [item, ...scene.queue];
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        queue,
+        highlight: { area: 'queue', ids: [item.id] },
+        operation: operationMeta('queue:pushFront'),
+        description: `把元素 ${quote(value)} 加入队首，队列长度变为 ${queue.length}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'queue:popBack': {
+      if (scene.queueKind !== 'deque') {
+        return fail('只有双向队列支持队尾出队，请先切换队列类型');
+      }
+      const back = scene.queue[scene.queue.length - 1];
+      if (!back) return fail('队列为空，无法执行 popBack');
+      const queue = scene.queue.slice(0, -1);
+      return success({
+        ...scene,
+        queue,
+        highlight: null,
+        operation: operationMeta('queue:popBack'),
+        description: `从队尾移除元素 ${quote(back.value)}，队列长度变为 ${queue.length}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'tree:set': {
+      const parsed = parseLevelOrder(op.values);
+      if (!parsed.ok) return fail(parsed.error);
+      const built = buildTreeFromLevelOrder(parsed.slots, scene.seq);
+      return success({
+        ...scene,
+        seq: built.nextSeq,
+        tree: built.nodes,
+        highlight: null,
+        operation: operationMeta('tree:set'),
+        description: `按层序设置二叉树，共 ${built.nodes.length} 个节点。`,
+        callReturn: null,
+      });
+    }
+
+    case 'tree:insert': {
+      const typed = op.value.trim();
+      if (typed.length > MAX_VALUE_LENGTH) return fail(`节点值最多 ${MAX_VALUE_LENGTH} 个字符`);
+      if (scene.tree.length === 0) {
+        if (!typed) return fail('树为空，请填写根节点的值');
+        const root: TreeNode = {
+          id: `t${scene.seq}`,
+          value: typed,
+          parentId: null,
+          leftId: null,
+          rightId: null,
+        };
+        return success({
+          ...scene,
+          seq: scene.seq + 1,
+          tree: [root],
+          highlight: { area: 'tree', ids: [root.id] },
+          operation: operationMeta('tree:insert'),
+          description: `树为空，插入根节点 ${quote(typed)}。`,
+          callReturn: null,
+        });
+      }
+      if (scene.tree.length >= MAX_TREE_NODES) {
+        return fail(`树最多支持 ${MAX_TREE_NODES} 个节点`);
+      }
+
+      const byId = treeMap(scene.tree);
+      let parent: TreeNode | undefined;
+      let side: 'left' | 'right';
+      let auto = false;
+      if (op.parentId !== undefined || op.side !== undefined) {
+        if (!op.parentId || !op.side) return fail('请同时选择父节点和左右位置');
+        parent = byId.get(op.parentId);
+        if (!parent) return fail('找不到指定的父节点');
+        const occupied = op.side === 'left' ? parent.leftId : parent.rightId;
+        if (occupied) {
+          return fail(
+            `${describeTreeNode(scene.tree, parent)} 的${op.side === 'left' ? '左' : '右'}子位置已有节点`,
+          );
+        }
+        side = op.side;
+      } else {
+        const slot = findFirstEmptySlot(scene.tree);
+        if (!slot) return fail('树已没有空位，无法继续插入');
+        parent = byId.get(slot.parentId);
+        if (!parent) return fail('找不到指定的父节点');
+        side = slot.side;
+        auto = true;
+      }
+
+      const depth = depthOf(scene.tree, parent.id) + 1;
+      if (depth > MAX_TREE_DEPTH) {
+        return fail(`树的最大深度为 ${MAX_TREE_DEPTH} 层`);
+      }
+
+      // 用户没填值时按位置自动命名：根节点的子节点叫 L / R，更深一层依次是 L1 / R1、L2 / R2…
+      const value = typed || defaultNodeName(side, depth);
+      const node: TreeNode = {
+        id: `t${scene.seq}`,
+        value,
+        parentId: parent.id,
+        leftId: null,
+        rightId: null,
+      };
+      const tree = scene.tree
+        .map((item) =>
+          item.id === parent.id
+            ? { ...item, ...(side === 'left' ? { leftId: node.id } : { rightId: node.id }) }
+            : item,
+        )
+        .concat(node);
+      const sideLabel = side === 'left' ? '左' : '右';
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        tree,
+        highlight: { area: 'tree', ids: [node.id] },
+        operation: operationMeta('tree:insert'),
+        description: `${auto ? '按层序找到第一个空位，' : ''}在 ${describeTreeNode(scene.tree, parent)} 的${sideLabel}子位置插入节点 ${quote(value)}${typed ? '' : '（未填写节点值，按位置自动命名）'}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'tree:update': {
+      const node = treeMap(scene.tree).get(op.nodeId);
+      if (!node) return fail('找不到指定的节点');
+      const valueError = validateValue(op.value);
+      if (valueError) return fail(valueError);
+      const value = op.value.trim();
+      const tree = scene.tree.map((item) =>
+        item.id === node.id ? { ...item, value } : item,
+      );
+      return success({
+        ...scene,
+        tree,
+        highlight: { area: 'tree', ids: [node.id] },
+        operation: operationMeta('tree:update'),
+        description: `把 ${describeTreeNode(scene.tree, node)} 的值修改为 ${quote(value)}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'tree:delete': {
+      const node = treeMap(scene.tree).get(op.nodeId);
+      if (!node) return fail('找不到指定的节点');
+      if (node.leftId || node.rightId) {
+        return fail(`节点 ${quote(node.value)} 还有子节点，只能先删除叶子节点`);
+      }
+      const tree = scene.tree
+        .filter((item) => item.id !== node.id)
+        .map((item) => {
+          if (item.id !== node.parentId) return item;
+          return {
+            ...item,
+            leftId: item.leftId === node.id ? null : item.leftId,
+            rightId: item.rightId === node.id ? null : item.rightId,
+          };
+        });
+      return success({
+        ...scene,
+        tree,
+        highlight: null,
+        operation: operationMeta('tree:delete'),
+        description: `删除叶子节点 ${quote(node.value)}，树剩余 ${tree.length} 个节点。`,
+        callReturn: null,
+      });
+    }
+
+    case 'graph:addNode': {
+      const valueError = validateValue(op.value, '顶点值');
+      if (valueError) return fail(valueError);
+      if (scene.graphNodes.length >= MAX_GRAPH_NODES) {
+        return fail(`图最多支持 ${MAX_GRAPH_NODES} 个顶点`);
+      }
+      const value = op.value.trim();
+      const node: GraphNode = { id: `g${scene.seq}`, value };
+      const graphNodes = [...scene.graphNodes, node];
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        graphNodes,
+        highlight: { area: 'graph', ids: [node.id] },
+        operation: operationMeta('graph:addNode'),
+        description: `添加顶点 ${quote(value)}，图共有 ${graphNodes.length} 个顶点。`,
+        callReturn: null,
+      });
+    }
+
+    case 'graph:addNodes': {
+      const values = parseListInput(op.values);
+      if (values.length === 0) return fail('请输入至少一个顶点，可用逗号或空格分隔');
+      if (scene.graphNodes.length + values.length > MAX_GRAPH_NODES) {
+        return fail(
+          `图最多支持 ${MAX_GRAPH_NODES} 个顶点，现在已有 ${scene.graphNodes.length} 个，最多还能加 ${Math.max(
+            MAX_GRAPH_NODES - scene.graphNodes.length,
+            0,
+          )} 个`,
+        );
+      }
+      for (const value of values) {
+        const error = validateValue(value, '顶点值');
+        if (error) return fail(error);
+      }
+      let seq = scene.seq;
+      const added: GraphNode[] = values.map((value) => ({ id: `g${seq++}`, value }));
+      const graphNodes = [...scene.graphNodes, ...added];
+      return success({
+        ...scene,
+        seq,
+        graphNodes,
+        highlight: { area: 'graph', ids: added.map((node) => node.id) },
+        operation: operationMeta('graph:addNodes'),
+        description:
+          values.length === 1
+            ? `添加顶点 ${quote(values[0]!)}，图共有 ${graphNodes.length} 个顶点。`
+            : `一次性添加 ${values.length} 个顶点 ${values.map((value) => quote(value)).join('、')}，图共有 ${graphNodes.length} 个顶点。`,
+        callReturn: null,
+      });
+    }
+
+    case 'graph:removeNode': {
+      const node = scene.graphNodes.find((item) => item.id === op.nodeId);
+      if (!node) return fail('找不到指定的顶点');
+      const graphNodes = scene.graphNodes.filter((item) => item.id !== node.id);
+      const graphEdges = scene.graphEdges.filter(
+        (edge) => edge.from !== node.id && edge.to !== node.id,
+      );
+      const removedEdges = scene.graphEdges.length - graphEdges.length;
+      return success({
+        ...scene,
+        graphNodes,
+        graphEdges,
+        highlight: null,
+        operation: operationMeta('graph:removeNode'),
+        description: `删除顶点 ${quote(node.value)}${removedEdges > 0 ? `，同时移除 ${removedEdges} 条关联的边` : ''}，图剩余 ${graphNodes.length} 个顶点。`,
+        callReturn: null,
+      });
+    }
+
+    case 'graph:addEdge': {
+      const from = scene.graphNodes.find((item) => item.id === op.from);
+      const to = scene.graphNodes.find((item) => item.id === op.to);
+      if (!from || !to) return fail('请选择两个已存在的顶点');
+      if (from.id === to.id) return fail('不能连接同一个顶点');
+      if (scene.graphEdges.length >= MAX_GRAPH_EDGES) {
+        return fail(`图最多支持 ${MAX_GRAPH_EDGES} 条边`);
+      }
+      if (findEdge(scene.graphEdges, from.id, to.id, op.directed)) {
+        return fail('这两个顶点之间已存在相同的边');
+      }
+      const edge: GraphEdge = { id: `e${scene.seq}`, from: from.id, to: to.id, directed: op.directed };
+      const graphEdges = [...scene.graphEdges, edge];
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        graphEdges,
+        highlight: { area: 'graph', ids: [edge.id] },
+        operation: operationMeta('graph:addEdge'),
+        description: `添加${op.directed ? '有向' : '无向'}边 ${quote(from.value)} ${op.directed ? '→' : '—'} ${quote(to.value)}，图共有 ${graphEdges.length} 条边。`,
+        callReturn: null,
+      });
+    }
+
+    case 'graph:removeEdge': {
+      const edge = scene.graphEdges.find((item) => item.id === op.edgeId);
+      if (!edge) return fail('找不到指定的边');
+      const values = new Map(scene.graphNodes.map((node) => [node.id, node.value]));
+      const graphEdges = scene.graphEdges.filter((item) => item.id !== edge.id);
+      return success({
+        ...scene,
+        graphEdges,
+        highlight: null,
+        operation: operationMeta('graph:removeEdge'),
+        description: `删除${edge.directed ? '有向' : '无向'}边 ${quote(values.get(edge.from) ?? '?')} ${edge.directed ? '→' : '—'} ${quote(values.get(edge.to) ?? '?')}，图剩余 ${graphEdges.length} 条边。`,
+        callReturn: null,
+      });
+    }
+
+    case 'call:call': {
+      const fn = op.fn.trim();
+      if (!fn) return fail('请输入函数名');
+      if (Array.from(fn).length > MAX_FUNCTION_NAME_LENGTH) {
+        return fail(`函数名最多 ${MAX_FUNCTION_NAME_LENGTH} 个字符`);
+      }
+      const args = op.args.map((arg) => arg.trim()).filter((arg) => arg.length > 0);
+      if (args.length > MAX_ARGS) return fail(`参数最多 ${MAX_ARGS} 个`);
+      for (const arg of args) {
+        if (Array.from(arg).length > MAX_ARG_LENGTH) {
+          return fail(`每个参数最多 ${MAX_ARG_LENGTH} 个字符`);
+        }
+      }
+      if (scene.callStack.some((frame) => frame.steps !== undefined)) {
+        return fail('当前正在进行递归，请使用「推进一步」继续');
+      }
+      if (scene.callStack.length >= MAX_CALL_DEPTH) {
+        return fail(`调用栈最深支持 ${MAX_CALL_DEPTH} 层，请先执行 return`);
+      }
+      const frame: CallFrame = {
+        id: `c${scene.seq}`,
+        fn,
+        args,
+        depth: scene.callStack.length + 1,
+      };
+      const callStack = [...scene.callStack, frame];
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        callStack,
+        highlight: { area: 'call', ids: [frame.id], note: '新的调用帧' },
+        operation: operationMeta('call:call'),
+        description: `调用函数 ${formatCall(frame)}，新的调用帧压入栈顶，当前深度 ${callStack.length}。`,
+        callReturn: null,
+      });
+    }
+
+    case 'call:return': {
+      const top = scene.callStack[scene.callStack.length - 1];
+      if (!top) return fail('调用栈为空，没有可返回的函数');
+      if (top.steps !== undefined) {
+        return fail('当前正在进行递归，请使用「推进一步」继续');
+      }
+      const value = op.value.trim();
+      const returnValue = value.length > 0 ? value : null;
+      if (returnValue && Array.from(returnValue).length > MAX_VALUE_LENGTH) {
+        return fail(`返回值最多 ${MAX_VALUE_LENGTH} 个字符`);
+      }
+      const callStack = scene.callStack.slice(0, -1);
+      const parent = callStack[callStack.length - 1];
+      const outcome =
+        returnValue === null
+          ? `${formatCall(top)} 执行结束（无返回值）`
+          : `${formatCall(top)} 返回 ${quote(returnValue)}`;
+      const destination = parent ? `，回到 ${formatCall(parent)} 继续执行` : '，调用栈清空，回到主程序';
+      return success({
+        ...scene,
+        callStack,
+        highlight: parent
+          ? { area: 'call', ids: [parent.id], note: '返回后继续执行' }
+          : null,
+        operation: operationMeta('call:return'),
+        description: `${outcome}${destination}。当前调用深度 ${callStack.length}。`,
+        callReturn: { frameId: top.id, fn: top.fn, value: returnValue },
+      });
+    }
+
+    case 'recursion:define': {
+      const error = validateRecursionPlan(op.plan);
+      if (error) return fail(error);
+      if (scene.callStack.length > 0) {
+        return fail('调用栈不为空，请先让所有函数返回再修改递归定义');
+      }
+      const plan = normalizePlan(op.plan);
+      return success({
+        ...scene,
+        recursionPlan: plan,
+        callCount: 0,
+        returnLog: [],
+        highlight: null,
+        operation: operationMeta('recursion:define'),
+        description: describePlan(plan),
+        callReturn: null,
+      });
+    }
+
+    case 'recursion:start': {
+      const plan = scene.recursionPlan;
+      if (!plan) return fail('请先定义递归函数（函数名 + 执行顺序）');
+      if (scene.callStack.length > 0) return fail('调用栈不为空，请先让所有函数返回');
+      const frame: CallFrame = {
+        id: `c${scene.seq}`,
+        fn: plan.fn,
+        args: [],
+        depth: 1,
+        ordinal: 1,
+        steps: buildFrameSteps(plan),
+        cursor: -1,
+      };
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        callCount: 1,
+        returnLog: [],
+        callStack: [frame],
+        highlight: { area: 'call', ids: [frame.id], note: '第 1 次调用入栈' },
+        operation: operationMeta('recursion:start'),
+        description: `开始递归：第 1 次调用 ${plan.fn}() 入栈（深度 1）。${nextStepHint(frame)}`,
+        callReturn: null,
+      });
+    }
+
+    case 'recursion:step': {
+      const plan: RecursionPlan | null = scene.recursionPlan;
+      const top = scene.callStack[scene.callStack.length - 1];
+      if (!plan || !top || top.steps === undefined) {
+        return fail('当前没有进行中的递归，请先定义递归函数并点击「开始递归」');
+      }
+      if (top.ended) {
+        return fail('这一层已经手动结束了，请点击「执行返回」让它出栈');
+      }
+
+      const index = nextPendingIndex(top);
+      const item = index >= 0 ? plan.items[index] : undefined;
+      const step = index >= 0 ? top.steps[index] : undefined;
+      if (!item || !step) {
+        return fail('这一层已经没有要执行的步骤了，请点击「执行返回」让它出栈');
+      }
+
+      if (item.kind === 'block') {
+        const steps = top.steps.map((entry, position) =>
+          position === index ? { ...entry, status: 'done' as const } : entry,
+        );
+        const updated: CallFrame = { ...top, steps, cursor: index };
+        const callStack = [...scene.callStack.slice(0, -1), updated];
+        return success({
+          ...scene,
+          callStack,
+          highlight: { area: 'call', ids: [top.id], note: item.label },
+          operation: operationMeta('recursion:step'),
+          description: `${frameName(top)}执行 ${item.label}${item.note ? `（${item.note}）` : ''}。代码块执行完就结束，不占调用栈。${nextStepHint(updated)}`,
+          callReturn: null,
+        });
+      }
+
+      if (scene.callStack.length >= MAX_CALL_DEPTH) {
+        return fail(`递归超过最大深度 ${MAX_CALL_DEPTH} 层，请先结束这一层`);
+      }
+      const ordinal = scene.callCount + 1;
+      const depth = top.depth + 1;
+      const child: CallFrame = {
+        id: `c${scene.seq}`,
+        fn: plan.fn,
+        args: [],
+        depth,
+        ordinal,
+        steps: buildFrameSteps(plan),
+        cursor: -1,
+      };
+      const steps = top.steps.map((entry, position) =>
+        position === index ? { ...entry, status: 'active' as const } : entry,
+      );
+      const updated: CallFrame = { ...top, steps, cursor: index };
+      const callStack = [...scene.callStack.slice(0, -1), updated, child];
+      return success({
+        ...scene,
+        seq: scene.seq + 1,
+        callCount: ordinal,
+        callStack,
+        highlight: { area: 'call', ids: [child.id], note: `第 ${ordinal} 次调用入栈` },
+        operation: operationMeta('recursion:step'),
+        description: `${frameName(top)}执行 ${item.label}：第 ${ordinal} 次调用入栈（深度 ${depth}）。现在栈顶是第 ${ordinal} 次调用。${nextStepHint(child)}`,
+        callReturn: null,
+      });
+    }
+
+    case 'recursion:end': {
+      const top = scene.callStack[scene.callStack.length - 1];
+      if (!top || top.steps === undefined) return fail('当前没有进行中的递归');
+      const raw = op.value.trim();
+      if (raw.length > MAX_VALUE_LENGTH) return fail(`返回值最多 ${MAX_VALUE_LENGTH} 个字符`);
+      return popFrame(scene, top, raw.length > 0 ? raw : null, { phrase: '被手动结束', log: '手动结束' }, 'recursion:end');
+    }
+
+    case 'recursion:return': {
+      const top = scene.callStack[scene.callStack.length - 1];
+      if (!top || top.steps === undefined) return fail('当前没有进行中的递归');
+      if (hasPendingSteps(top)) {
+        return fail('这一层还有步骤没执行，请先「推进一步」；想立刻结束请用「结束这一层并返回」');
+      }
+      const raw = op.value.trim();
+      if (raw.length > MAX_VALUE_LENGTH) return fail(`返回值最多 ${MAX_VALUE_LENGTH} 个字符`);
+      return popFrame(scene, top, raw.length > 0 ? raw : null, { phrase: '的步骤都执行完了', log: '步骤执行完' }, 'recursion:return');
+    }
+
+    case 'note': {
+      const text = op.text.trim();
+      if (!text) return fail('注释内容不能为空');
+      if (Array.from(text).length > MAX_NOTE_LENGTH) {
+        return fail(`注释最多 ${MAX_NOTE_LENGTH} 个字符`);
+      }
+      return success({
+        ...scene,
+        highlight: null,
+        operation: operationMeta('note'),
+        description: `注释：${text}`,
+        callReturn: null,
+      });
+    }
+
+    default: {
+      const exhaustive: never = op;
+      return fail(`未知操作：${JSON.stringify(exhaustive)}`);
+    }
+  }
+}

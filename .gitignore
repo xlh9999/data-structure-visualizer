@@ -1,0 +1,23 @@
+# 依赖
+node_modules/
+
+# 构建产物（standalone/ 里的单文件版本会提交，方便直接下载）
+dist/
+
+# 本地环境
+.env
+.env.*
+!.env.example
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.local
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 日志
+*.log
+npm-debug.log*
