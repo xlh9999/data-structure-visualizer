@@ -5,9 +5,11 @@ import type { History, Operation, RecursionPlan } from '../types';
 
 const PLAN: RecursionPlan = {
   fn: 'sum',
+  vars: [{ name: 'n', kind: 'number', initial: '3', isParam: true }],
   items: [
-    { kind: 'block', id: 'b1', label: '代码块1' },
-    { kind: 'call', id: 'c1', label: '递归调用1' },
+    { kind: 'block', id: 'b1', label: '代码块1', code: ['n = n - 1'] },
+    { kind: 'call', id: 'c1', label: '递归调用1', args: ['n'] },
+    { kind: 'block', id: 'b2', label: '代码块2', code: ['n = n + 1'] },
   ],
 };
 
@@ -52,8 +54,9 @@ describe('导出 / 导入 JSON', () => {
     const scene = imported?.frames[imported.frames.length - 1]?.scene;
     const frame = scene?.callStack[0];
     expect(scene?.recursionPlan).toEqual(PLAN);
-    expect(frame?.steps?.map((entry) => entry.status)).toEqual(['done', 'active']);
-    expect(frame?.cursor).toBe(1);
+    expect(frame?.vars).toEqual({ n: 2 });
+    expect(frame?.exec?.index).toBe(2);
+    expect(scene?.heap).toBeDefined();
     expect(scene?.tree).toHaveLength(3);
     expect(scene?.queueKind).toBe('circular');
     expect(scene?.arrayCapacity).toBe(6);
@@ -115,7 +118,7 @@ describe('导出 / 导入 JSON', () => {
     expect(scene?.graphNodes).toEqual([]);
     expect(scene?.graphEdges).toEqual([]);
     expect(scene?.recursionPlan).toBeNull();
-    expect(scene?.callStack[0]?.steps).toBeUndefined();
+    expect(scene?.callStack[0]?.exec).toBeUndefined();
   });
 
   it('重复帧 id、空帧、损坏场景被拒绝', () => {

@@ -7,9 +7,11 @@ import type { Operation, RecursionPlan, Scene } from '../types';
 
 const PLAN: RecursionPlan = {
   fn: 'sum',
+  vars: [{ name: 'n', kind: 'number', initial: '3', isParam: true }],
   items: [
-    { kind: 'block', id: 'b1', label: '代码块1' },
-    { kind: 'call', id: 'c1', label: '递归调用1' },
+    { kind: 'block', id: 'b1', label: '代码块1', code: ['n = n - 1'] },
+    { kind: 'call', id: 'c1', label: '递归调用1', args: ['n'] },
+    { kind: 'block', id: 'b2', label: '代码块2', code: ['n = n + 1'] },
   ],
 };
 

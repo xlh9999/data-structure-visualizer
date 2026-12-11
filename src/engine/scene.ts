@@ -23,6 +23,7 @@ export function createEmptyScene(): Scene {
     graphNodes: [],
     graphEdges: [],
     callStack: [],
+    heap: {},
     recursionPlan: null,
     callCount: 0,
     returnLog: [],

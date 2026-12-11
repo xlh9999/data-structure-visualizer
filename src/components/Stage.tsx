@@ -9,7 +9,6 @@ import { usePhasePlayer } from '../hooks/usePhasePlayer';
 import { useAppStore } from '../store/useAppStore';
 import { ArrayPanel } from './ArrayPanel';
 import { CallStackPanel } from './CallStackPanel';
-import { FunctionBodyPanel } from './FunctionBodyPanel';
 import { GraphPanel } from './GraphPanel';
 import { MatrixPanel } from './MatrixPanel';
 import { PhaseCaption } from './PhaseCaption';
@@ -73,10 +72,7 @@ export function Stage({ scene }: { readonly scene: Scene }) {
       {structure === 'graph' ? <GraphPanel {...panelProps} /> : null}
       {structure === 'recursion' ? (
         <>
-          <div className="rec-duo">
-            <FunctionBodyPanel {...panelProps} />
-            <CallStackPanel {...panelProps} />
-          </div>
+          <CallStackPanel {...panelProps} />
           <ReturnLogPanel scene={scene} />
         </>
       ) : null}

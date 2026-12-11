@@ -2,13 +2,24 @@ import { formatCall, formatValueList, operationMeta, quote, QUEUE_KIND_LABELS } 
 import { findEdge, MAX_GRAPH_EDGES, MAX_GRAPH_NODES } from './graph';
 import { MAX_CIRCULAR_CAPACITY, MIN_CIRCULAR_CAPACITY, queueSlotOf } from './queue';
 import {
-  buildFrameSteps,
+  currentItem,
   describePlan,
-  hasPendingSteps,
-  nextPendingIndex,
+  isFrameFinished,
   normalizePlan,
+  resolveItems,
   validateRecursionPlan,
 } from './recursionPlan';
+import {
+  applyStatement,
+  evalExpression,
+  formatValue,
+  isListKind,
+  kindOfValue,
+  parseInitial,
+  parseStatement,
+  VAR_KIND_LABELS,
+} from './values';
+import type { Lookup, MutCtx, Primitive, Value } from './values';
 import { DEFAULT_QUEUE_CAPACITY } from './scene';
 import {
   buildTreeFromLevelOrder,
@@ -24,6 +35,8 @@ import {
 import type {
   CallFrame,
   MatrixCell,
+  RuntimeValue,
+  VarDef,
   GraphEdge,
   GraphNode,
   Operation,
@@ -132,14 +145,23 @@ function fullArrayMessage(scene: Scene): string {
   return `数组已满（${scene.array.length} / ${scene.arrayCapacity}），请先删除元素或扩大容量`;
 }
 
-/** 递归帧里「下一步要做什么」的一句话说明。 */
-function nextStepHint(frame: CallFrame): string {
-  const index = nextPendingIndex(frame);
-  const step = index >= 0 ? frame.steps?.[index] : undefined;
-  if (!step) return '这一层的步骤都做完了，下一步执行返回。';
-  return step.kind === 'call'
-    ? `下一步：执行 ${step.label}，会压入新的一层。`
-    : `下一步：执行 ${step.label}（代码块执行完就结束，不占调用栈）。`;
+/* ------------------------------ 递归执行 ------------------------------ */
+
+type Heap = Readonly<Record<string, readonly Primitive[]>>;
+
+function cloneHeap(heap: Heap): Record<string, Primitive[]> {
+  const next: Record<string, Primitive[]> = {};
+  for (const [key, list] of Object.entries(heap)) next[key] = [...list];
+  return next;
+}
+
+/** 复制整条调用栈：帧里的变量表和循环状态都要独立，才能生成不可变快照。 */
+function cloneFrames(frames: readonly CallFrame[]): CallFrame[] {
+  return frames.map((frame) => ({
+    ...frame,
+    ...(frame.vars ? { vars: { ...frame.vars } } : {}),
+    ...(frame.exec ? { exec: { ...frame.exec, loops: { ...frame.exec.loops } } } : {}),
+  }));
 }
 
 /** 第几次调用 / 第几层，用于说明文字。 */
@@ -147,9 +169,149 @@ function frameName(frame: CallFrame): string {
   return frame.ordinal === undefined ? formatCall(frame) : `第 ${frame.ordinal} 次调用`;
 }
 
-/** 弹出栈顶帧：记录返回值，把父帧里正在执行的那次递归调用标记为已完成。 */
+/** 读变量（列表按引用读出，供表达式读取元素）。 */
+function lookupOf(frame: CallFrame, heap: Heap): Lookup {
+  return (name: string): Value | undefined => {
+    const stored = frame.vars?.[name];
+    if (stored === undefined) return undefined;
+    if (typeof stored === 'object') {
+      const list = heap[stored.ref];
+      return list ? [...list] : [];
+    }
+    return stored;
+  };
+}
+
+/** 语句执行用的读写入口：列表返回堆里的真数组，才能原地 add / swap。 */
+function mutationCtx(frame: CallFrame, heap: Record<string, Primitive[]>): MutCtx {
+  return {
+    get: (name: string): Value | undefined => {
+      const stored = frame.vars?.[name];
+      if (stored === undefined) return undefined;
+      if (typeof stored === 'object') return heap[stored.ref];
+      return stored;
+    },
+    set: (name: string, value: Value): void => {
+      const vars = frame.vars as Record<string, RuntimeValue> | undefined;
+      if (!vars || !(name in vars)) throw new Error(`没有声明变量「${name}」`);
+      vars[name] = value as Primitive;
+    },
+  };
+}
+
+interface SeqRef {
+  n: number;
+}
+
+/** 按变量定义生成一个值：列表会分配一个堆引用。 */
+function makeValue(variable: VarDef, heap: Record<string, Primitive[]>, seq: SeqRef): RuntimeValue {
+  const value = parseInitial(variable.kind, variable.initial);
+  if (Array.isArray(value)) {
+    const ref = `h${seq.n++}`;
+    heap[ref] = value;
+    return { ref };
+  }
+  return value;
+}
+
+function createRecursionFrame(
+  plan: RecursionPlan,
+  options: {
+    readonly id: string;
+    readonly ordinal: number;
+    readonly depth: number;
+    readonly args?: readonly RuntimeValue[];
+  },
+  heap: Record<string, Primitive[]>,
+  seq: SeqRef,
+): CallFrame {
+  const vars: Record<string, RuntimeValue> = {};
+  const params = plan.vars.filter((item) => item.isParam);
+  const provided = options.args;
+  for (const variable of plan.vars) {
+    if (variable.isParam && provided) {
+      const index = params.findIndex((item) => item.name === variable.name);
+      const value = provided[index];
+      if (value === undefined) throw new Error(`参数「${variable.name}」没有值`);
+      vars[variable.name] = value;
+    } else {
+      // 第一次调用：参数也用它自己的初值
+      vars[variable.name] = makeValue(variable, heap, seq);
+    }
+  }
+  return {
+    id: options.id,
+    fn: plan.fn,
+    args: [],
+    depth: options.depth,
+    ordinal: options.ordinal,
+    vars,
+    exec: { path: [], index: 0, line: 0, loops: {}, waiting: false },
+  };
+}
+
+function checkParamValue(variable: VarDef, value: RuntimeValue): string | null {
+  if (isListKind(variable.kind)) {
+    return typeof value === 'object'
+      ? null
+      : `参数「${variable.name}」需要一个列表，请传列表变量名`;
+  }
+  if (typeof value === 'object') {
+    return `参数「${variable.name}」需要${VAR_KIND_LABELS[variable.kind]}，不能传列表`;
+  }
+  const actual = kindOfValue(value);
+  if (actual !== variable.kind) {
+    return `参数「${variable.name}」需要${VAR_KIND_LABELS[variable.kind]}，实际是${VAR_KIND_LABELS[actual]}`;
+  }
+  return null;
+}
+
+/** 计算一个实参；如果直接写列表变量名，就按引用传过去。 */
+function evaluateArg(text: string, frame: CallFrame, heap: Heap): RuntimeValue {
+  const trimmed = text.trim();
+  const direct = frame.vars?.[trimmed];
+  if (direct !== undefined && typeof direct === 'object') return direct;
+  const value = evalExpression(trimmed, lookupOf(frame, heap));
+  if (Array.isArray(value)) throw new Error('实参不能直接写列表，请传列表变量名');
+  return value;
+}
+
+/** 堆里下一个可用的引用编号。 */
+function nextHeapSeq(heap: Heap): number {
+  let max = 0;
+  for (const key of Object.keys(heap)) {
+    const value = Number(key.replace(/^h/u, ''));
+    if (Number.isFinite(value) && value > max) max = value;
+  }
+  return max + 1;
+}
+
+/** 变量的显示文本：列表从堆里取当前内容。 */
+function displayRuntimeValue(value: RuntimeValue, heap: Heap): string {
+  if (typeof value === 'object') {
+    const list = heap[value.ref];
+    return formatValue(list ? [...list] : []);
+  }
+  return formatValue(value);
+}
+
+/** 这一层接下来会发生什么。 */
+function hintOf(plan: RecursionPlan, frame: CallFrame): string {
+  if (!frame.exec) return '';
+  if (isFrameFinished(plan, frame.exec)) return '这一层的步骤都做完了，下一步执行返回。';
+  const item = currentItem(plan, frame.exec);
+  if (!item) return '下一步：进入下一轮循环。';
+  if (item.kind === 'block') {
+    return `下一步：执行 ${item.label} 第 ${frame.exec.line + 1} 行`;
+  }
+  if (item.kind === 'call') return `下一步：执行 ${item.label}，压入新的一层。`;
+  return `下一步：进入 ${item.label}（for ${item.varName} = ${item.from} …）。`;
+}
+
+/** 弹出栈顶帧：记录返回值，并让父帧继续往下执行。 */
 function popFrame(
   scene: Scene,
+  plan: RecursionPlan,
   top: CallFrame,
   value: string | null,
   reason: { readonly phrase: string; readonly log: string },
@@ -157,26 +319,19 @@ function popFrame(
 ): OperationResult {
   const rest = scene.callStack.slice(0, -1);
   const parent = rest[rest.length - 1];
-  let callStack = rest;
-  if (parent?.steps) {
-    const activeIndex = parent.steps.findIndex((step) => step.status === 'active');
-    if (activeIndex >= 0) {
-      const steps = parent.steps.map((step, index) =>
-        index === activeIndex ? { ...step, status: 'done' as const, returnValue: value } : step,
-      );
-      callStack = [...rest.slice(0, -1), { ...parent, steps }];
-    }
-  }
+  const callStack = parent?.exec
+    ? [...rest.slice(0, -1), { ...parent, exec: { ...parent.exec, waiting: false } }]
+    : rest;
 
   const outcome = value === null ? '没有返回值' : `返回值 ${quote(value)}`;
-  const pending = (top.steps ?? []).filter((step) => step.status === 'pending').length;
-  const skipped = pending > 0 ? `（跳过剩下 ${pending} 个步骤）` : '';
+  const skipped =
+    top.exec && !isFrameFinished(plan, top.exec) ? '（跳过剩下的步骤）' : '';
   const record =
     top.ordinal === undefined
       ? `记录：${formatCall(top)} → ${outcome}。`
       : `记录：第 ${top.ordinal} 次调用（深度 ${top.depth}）→ ${outcome}。`;
   const tail = parent
-    ? `${frameName(top)}出栈，回到${frameName(parent)}。${nextStepHint(parent)}`
+    ? `${frameName(top)}出栈，回到${frameName(parent)}。${hintOf(plan, parent)}`
     : '调用栈已清空，递归结束。';
 
   return success({
@@ -978,7 +1133,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
           return fail(`每个参数最多 ${MAX_ARG_LENGTH} 个字符`);
         }
       }
-      if (scene.callStack.some((frame) => frame.steps !== undefined)) {
+      if (scene.callStack.some((frame) => frame.exec !== undefined)) {
         return fail('当前正在进行递归，请使用「推进一步」继续');
       }
       if (scene.callStack.length >= MAX_CALL_DEPTH) {
@@ -1005,7 +1160,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
     case 'call:return': {
       const top = scene.callStack[scene.callStack.length - 1];
       if (!top) return fail('调用栈为空，没有可返回的函数');
-      if (top.steps !== undefined) {
+      if (top.exec !== undefined) {
         return fail('当前正在进行递归，请使用「推进一步」继续');
       }
       const value = op.value.trim();
@@ -1044,6 +1199,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         recursionPlan: plan,
         callCount: 0,
         returnLog: [],
+        heap: {},
         highlight: null,
         operation: operationMeta('recursion:define'),
         description: describePlan(plan),
@@ -1053,111 +1209,271 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
 
     case 'recursion:start': {
       const plan = scene.recursionPlan;
-      if (!plan) return fail('请先定义递归函数（函数名 + 执行顺序）');
+      if (!plan) return fail('请先定义递归函数（函数名 + 变量 + 执行顺序）');
       if (scene.callStack.length > 0) return fail('调用栈不为空，请先让所有函数返回');
-      const frame: CallFrame = {
-        id: `c${scene.seq}`,
-        fn: plan.fn,
-        args: [],
-        depth: 1,
-        ordinal: 1,
-        steps: buildFrameSteps(plan),
-        cursor: -1,
-      };
+      const heap: Record<string, Primitive[]> = {};
+      let frame: CallFrame;
+      try {
+        frame = createRecursionFrame(
+          plan,
+          { id: `c${scene.seq}`, ordinal: 1, depth: 1 },
+          heap,
+          { n: 1 },
+        );
+      } catch (error) {
+        return fail((error as Error).message);
+      }
       return success({
         ...scene,
         seq: scene.seq + 1,
         callCount: 1,
         returnLog: [],
+        heap,
         callStack: [frame],
         highlight: { area: 'call', ids: [frame.id], note: '第 1 次调用入栈' },
         operation: operationMeta('recursion:start'),
-        description: `开始递归：第 1 次调用 ${plan.fn}() 入栈（深度 1）。${nextStepHint(frame)}`,
+        description: `开始递归：第 1 次调用 ${plan.fn}() 入栈（深度 1），参数 ${Object.entries(
+          frame.vars ?? {},
+        )
+          .filter(([name]) => plan.vars.some((item) => item.name === name && item.isParam))
+          .map(([name, value]) => `${name} = ${displayRuntimeValue(value, heap)}`)
+          .join('、')}。${hintOf(plan, frame)}`,
         callReturn: null,
       });
     }
 
     case 'recursion:step': {
-      const plan: RecursionPlan | null = scene.recursionPlan;
+      const plan = scene.recursionPlan;
       const top = scene.callStack[scene.callStack.length - 1];
-      if (!plan || !top || top.steps === undefined) {
+      if (!plan || !top || !top.exec) {
         return fail('当前没有进行中的递归，请先定义递归函数并点击「开始递归」');
       }
-      if (top.ended) {
-        return fail('这一层已经手动结束了，请点击「执行返回」让它出栈');
-      }
+      if (top.ended) return fail('这一层已经手动结束了，请点击「执行返回」让它出栈');
 
-      const index = nextPendingIndex(top);
-      const item = index >= 0 ? plan.items[index] : undefined;
-      const step = index >= 0 ? top.steps[index] : undefined;
-      if (!item || !step) {
-        return fail('这一层已经没有要执行的步骤了，请点击「执行返回」让它出栈');
-      }
+      const frames = cloneFrames(scene.callStack);
+      const heap = cloneHeap(scene.heap);
+      let current = frames[frames.length - 1]!;
+      const exec = current.exec!;
+      const items = resolveItems(plan, exec.path);
+      const item = items[exec.index];
+      const seq: SeqRef = { n: nextHeapSeq(heap) };
 
-      if (item.kind === 'block') {
-        const steps = top.steps.map((entry, position) =>
-          position === index ? { ...entry, status: 'done' as const } : entry,
-        );
-        const updated: CallFrame = { ...top, steps, cursor: index };
-        const callStack = [...scene.callStack.slice(0, -1), updated];
+      if (!item) {
+        if (exec.path.length === 0) {
+          return fail('这一层已经没有要执行的步骤了，请点击「执行返回」让它出栈');
+        }
+        const loopId = exec.path[exec.path.length - 1]!;
+        const loop = exec.loops[loopId]!;
+        const parentPath = exec.path.slice(0, -1);
+        const parentItems = resolveItems(plan, parentPath);
+        const loopItem = parentItems.find((entry) => entry.id === loopId);
+        const varName = loopItem?.kind === 'loop' ? loopItem.varName : 'i';
+        const next = loop.i + 1;
+        if (next < loop.to) {
+          current = {
+            ...current,
+            vars: { ...current.vars, [varName]: next },
+            exec: { ...exec, index: 0, line: 0, loops: { ...exec.loops, [loopId]: { ...loop, i: next } } },
+          };
+          frames[frames.length - 1] = current;
+          return success({
+            ...scene,
+            callStack: frames,
+            heap,
+            highlight: { area: 'call', ids: [current.id], note: `${varName} = ${next}` },
+            operation: operationMeta('recursion:step'),
+            description: `${frameName(current)}：${varName} = ${next}（第 ${
+              next - loop.from + 1
+            } 轮 / 共 ${loop.to - loop.from} 轮），继续执行循环体。`,
+            callReturn: null,
+          });
+        }
+        const loopIndex = parentItems.findIndex((entry) => entry.id === loopId);
+        current = {
+          ...current,
+          exec: {
+            path: parentPath,
+            index: loopIndex + 1,
+            line: 0,
+            loops: { ...exec.loops, [loopId]: { ...loop, i: loop.to } },
+            waiting: false,
+          },
+        };
+        frames[frames.length - 1] = current;
         return success({
           ...scene,
-          callStack,
-          highlight: { area: 'call', ids: [top.id], note: item.label },
+          callStack: frames,
+          heap,
+          highlight: { area: 'call', ids: [current.id], note: '循环结束' },
           operation: operationMeta('recursion:step'),
-          description: `${frameName(top)}执行 ${item.label}${item.note ? `（${item.note}）` : ''}。代码块执行完就结束，不占调用栈。${nextStepHint(updated)}`,
+          description: `${frameName(current)}：${varName} 走完 ${loop.from} → ${
+            loop.to - 1
+          }（共 ${loop.to - loop.from} 轮），退出循环。`,
           callReturn: null,
         });
       }
 
-      if (scene.callStack.length >= MAX_CALL_DEPTH) {
-        return fail(`递归超过最大深度 ${MAX_CALL_DEPTH} 层，请先结束这一层`);
+      if (item.kind === 'block') {
+        const lineIndex = exec.line;
+        const source = item.code[lineIndex] ?? '';
+        let detail: string;
+        try {
+          detail = applyStatement(parseStatement(source), mutationCtx(current, heap));
+        } catch (error) {
+          return fail(`${item.label} 第 ${lineIndex + 1} 行：${(error as Error).message}`);
+        }
+        const blockDone = lineIndex + 1 >= item.code.length;
+        current = {
+          ...current,
+          exec: blockDone
+            ? { ...exec, index: exec.index + 1, line: 0 }
+            : { ...exec, line: lineIndex + 1 },
+        };
+        frames[frames.length - 1] = current;
+        return success({
+          ...scene,
+          callStack: frames,
+          heap,
+          highlight: { area: 'call', ids: [current.id], note: item.label },
+          operation: operationMeta('recursion:step'),
+          description: `${frameName(current)} · ${item.label} 第 ${lineIndex + 1} 行「${source}」→ ${detail}。${
+            blockDone ? '这块执行完。' : ''
+          }${hintOf(plan, current)}`,
+          callReturn: null,
+        });
       }
-      const ordinal = scene.callCount + 1;
-      const depth = top.depth + 1;
-      const child: CallFrame = {
-        id: `c${scene.seq}`,
-        fn: plan.fn,
-        args: [],
-        depth,
-        ordinal,
-        steps: buildFrameSteps(plan),
-        cursor: -1,
+
+      if (item.kind === 'call') {
+        const params = plan.vars.filter((entry) => entry.isParam);
+        let args: RuntimeValue[];
+        try {
+          if (item.args.length !== params.length) {
+            throw new Error(`${item.label} 需要 ${params.length} 个实参`);
+          }
+          args = item.args.map((arg) => evaluateArg(arg, current, heap));
+          for (let index = 0; index < params.length; index += 1) {
+            const typeError = checkParamValue(params[index]!, args[index]!);
+            if (typeError) return fail(typeError);
+          }
+        } catch (error) {
+          return fail(`${item.label}：${(error as Error).message}`);
+        }
+        if (scene.callStack.length >= MAX_CALL_DEPTH) {
+          return fail(`递归超过最大深度 ${MAX_CALL_DEPTH} 层，请先结束这一层`);
+        }
+        const ordinal = scene.callCount + 1;
+        const child = createRecursionFrame(
+          plan,
+          { id: `c${scene.seq}`, ordinal, depth: current.depth + 1, args },
+          heap,
+          seq,
+        );
+        current = { ...current, exec: { ...exec, index: exec.index + 1, line: 0 } };
+        frames[frames.length - 1] = current;
+        frames.push(child);
+        return success({
+          ...scene,
+          seq: scene.seq + 1,
+          callCount: ordinal,
+          callStack: frames,
+          heap,
+          highlight: { area: 'call', ids: [child.id], note: `第 ${ordinal} 次调用入栈` },
+          operation: operationMeta('recursion:step'),
+          description: `${frameName(current)}执行 ${item.label}：第 ${ordinal} 次调用入栈（深度 ${
+            child.depth
+          }），参数 ${params
+            .map((param, index) => `${param.name} = ${displayRuntimeValue(args[index]!, heap)}`)
+            .join('、')}。${hintOf(plan, child)}`,
+          callReturn: null,
+        });
+      }
+
+      // loop
+      let from: Value;
+      let to: Value;
+      try {
+        from = evalExpression(item.from, lookupOf(current, heap));
+        to = evalExpression(item.to, lookupOf(current, heap));
+      } catch (error) {
+        return fail(`${item.label} 的循环范围算不出来：${(error as Error).message}`);
+      }
+      if (typeof from !== 'number' || typeof to !== 'number') {
+        return fail(`${item.label} 的循环范围必须是数字`);
+      }
+      if (from >= to) {
+        current = { ...current, exec: { ...exec, index: exec.index + 1, line: 0 } };
+        frames[frames.length - 1] = current;
+        return success({
+          ...scene,
+          callStack: frames,
+          heap,
+          highlight: { area: 'call', ids: [current.id], note: item.label },
+          operation: operationMeta('recursion:step'),
+          description: `${frameName(current)}：${item.label} 的范围 ${from} < ${to} 不成立，整个循环跳过。${hintOf(
+            plan,
+            current,
+          )}`,
+          callReturn: null,
+        });
+      }
+      current = {
+        ...current,
+        vars: { ...current.vars, [item.varName]: from },
+        exec: {
+          path: [...exec.path, item.id],
+          index: 0,
+          line: 0,
+          loops: { ...exec.loops, [item.id]: { from, to, i: from } },
+          waiting: false,
+        },
       };
-      const steps = top.steps.map((entry, position) =>
-        position === index ? { ...entry, status: 'active' as const } : entry,
-      );
-      const updated: CallFrame = { ...top, steps, cursor: index };
-      const callStack = [...scene.callStack.slice(0, -1), updated, child];
+      frames[frames.length - 1] = current;
       return success({
         ...scene,
-        seq: scene.seq + 1,
-        callCount: ordinal,
-        callStack,
-        highlight: { area: 'call', ids: [child.id], note: `第 ${ordinal} 次调用入栈` },
+        callStack: frames,
+        heap,
+        highlight: { area: 'call', ids: [current.id], note: `${item.varName} = ${from}` },
         operation: operationMeta('recursion:step'),
-        description: `${frameName(top)}执行 ${item.label}：第 ${ordinal} 次调用入栈（深度 ${depth}）。现在栈顶是第 ${ordinal} 次调用。${nextStepHint(child)}`,
+        description: `${frameName(current)} 进入 ${item.label}：${item.varName} 从 ${from} 到 ${
+          to - 1
+        }，共 ${to - from} 轮。`,
         callReturn: null,
       });
     }
 
     case 'recursion:end': {
+      const plan = scene.recursionPlan;
       const top = scene.callStack[scene.callStack.length - 1];
-      if (!top || top.steps === undefined) return fail('当前没有进行中的递归');
+      if (!plan || !top || !top.exec) return fail('当前没有进行中的递归');
       const raw = op.value.trim();
       if (raw.length > MAX_VALUE_LENGTH) return fail(`返回值最多 ${MAX_VALUE_LENGTH} 个字符`);
-      return popFrame(scene, top, raw.length > 0 ? raw : null, { phrase: '被手动结束', log: '手动结束' }, 'recursion:end');
+      return popFrame(
+        scene,
+        plan,
+        top,
+        raw.length > 0 ? raw : null,
+        { phrase: '被手动结束', log: '手动结束' },
+        'recursion:end',
+      );
     }
 
     case 'recursion:return': {
+      const plan = scene.recursionPlan;
       const top = scene.callStack[scene.callStack.length - 1];
-      if (!top || top.steps === undefined) return fail('当前没有进行中的递归');
-      if (hasPendingSteps(top)) {
+      if (!plan || !top || !top.exec) return fail('当前没有进行中的递归');
+      if (!isFrameFinished(plan, top.exec)) {
         return fail('这一层还有步骤没执行，请先「推进一步」；想立刻结束请用「结束这一层并返回」');
       }
       const raw = op.value.trim();
       if (raw.length > MAX_VALUE_LENGTH) return fail(`返回值最多 ${MAX_VALUE_LENGTH} 个字符`);
-      return popFrame(scene, top, raw.length > 0 ? raw : null, { phrase: '的步骤都执行完了', log: '步骤执行完' }, 'recursion:return');
+      return popFrame(
+        scene,
+        plan,
+        top,
+        raw.length > 0 ? raw : null,
+        { phrase: '的步骤都执行完了', log: '步骤执行完' },
+        'recursion:return',
+      );
     }
 
     case 'note': {

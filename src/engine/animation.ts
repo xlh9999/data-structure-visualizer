@@ -575,28 +575,6 @@ function planGraph(
   return phases;
 }
 
-/** 找出这一帧里状态发生变化的那一步，用一句话说明发生了什么。 */
-function changedStep(before: CallFrame | undefined, after: CallFrame | undefined): string | null {
-  if (!before?.steps || !after?.steps) return null;
-  for (let index = 0; index < after.steps.length; index += 1) {
-    const from = before.steps[index];
-    const to = after.steps[index];
-    if (!from || !to || from.status === to.status) continue;
-    if (to.kind === 'block' && to.status === 'done') {
-      return `执行 ${to.label}${to.note ? `（${to.note}）` : ''}`;
-    }
-    if (to.kind === 'call' && to.status === 'active') {
-      return `执行 ${to.label}：新的调用帧入栈`;
-    }
-    if (to.kind === 'call' && to.status === 'done') {
-      return to.returnValue === null || to.returnValue === undefined
-        ? `${to.label} 已返回（无返回值）`
-        : `${to.label} 已返回 ${quote(to.returnValue)}`;
-    }
-  }
-  return null;
-}
-
 function planCalls(
   previous: Scene,
   next: Scene,
@@ -639,12 +617,9 @@ function planCalls(
 
   if (phases.length === 0 && d.updated.length > 0) {
     const id = d.updated[d.updated.length - 1]!;
-    const before = previous.callStack.find((frame) => frame.id === id);
-    const after = next.callStack.find((frame) => frame.id === id);
-    const changed = changedStep(before, after);
     phases.push({
       key: 'update',
-      label: changed ?? next.description,
+      label: next.description,
       focus: [id],
     });
   }

@@ -1,19 +1,20 @@
 import { executeOperation, getCurrentFrame } from './history';
-import { hasPendingSteps, nextPendingIndex } from './recursionPlan';
+import { currentItem, isFrameFinished } from './recursionPlan';
 import type { History, Scene } from './types';
 
-export const MAX_RECURSION_STEPS = 600;
+export const MAX_RECURSION_STEPS = 800;
 
 /** 栈顶帧是否属于一次还没结束的递归。 */
 export function isRecursionActive(scene: Scene): boolean {
   const top = scene.callStack[scene.callStack.length - 1];
-  return Boolean(top && top.steps !== undefined);
+  return Boolean(top && top.exec);
 }
 
 /** 当前栈顶这一层是否已经可以返回（步骤都执行完了）。 */
 export function canReturnTop(scene: Scene): boolean {
   const top = scene.callStack[scene.callStack.length - 1];
-  return Boolean(top && top.steps !== undefined && !hasPendingSteps(top));
+  const plan = scene.recursionPlan;
+  return Boolean(top?.exec && plan && isFrameFinished(plan, top.exec));
 }
 
 export interface RunRecursionOptions {
@@ -45,16 +46,16 @@ export function runRecursion(
 
   while (steps < MAX_RECURSION_STEPS) {
     const scene = getCurrentFrame(current).scene;
+    const plan = scene.recursionPlan;
     const top = scene.callStack[scene.callStack.length - 1];
-    if (!top || top.steps === undefined) break;
+    if (!plan || !top?.exec) break;
 
     let operation;
-    if (!hasPendingSteps(top)) {
+    if (isFrameFinished(plan, top.exec)) {
       operation = { type: 'recursion:return' as const, value };
     } else {
-      const index = nextPendingIndex(top);
-      const step = top.steps[index];
-      if (step?.kind === 'call' && top.depth >= maxDepth) {
+      const item = currentItem(plan, top.exec);
+      if (item?.kind === 'call' && top.depth >= maxDepth) {
         operation = { type: 'recursion:end' as const, value };
       } else {
         operation = { type: 'recursion:step' as const };

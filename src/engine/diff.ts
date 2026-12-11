@@ -100,9 +100,9 @@ function diffCalls(previous: readonly CallFrame[], next: readonly CallFrame[]): 
   for (const frame of next) {
     const before = previousById.get(frame.id);
     if (!before) continue;
-    const beforeSteps = JSON.stringify([before.steps ?? null, before.cursor ?? null, before.ended ?? null]);
-    const nextSteps = JSON.stringify([frame.steps ?? null, frame.cursor ?? null, frame.ended ?? null]);
-    if (beforeSteps !== nextSteps) updated.push(frame.id);
+    const beforeState = JSON.stringify([before.vars ?? null, before.exec ?? null, before.ended ?? null]);
+    const nextState = JSON.stringify([frame.vars ?? null, frame.exec ?? null, frame.ended ?? null]);
+    if (beforeState !== nextState) updated.push(frame.id);
   }
   return {
     pushed: next.filter((frame) => !previousIds.has(frame.id)).map((frame) => frame.id),

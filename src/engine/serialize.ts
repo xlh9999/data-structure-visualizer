@@ -1,10 +1,11 @@
 import { OPERATION_LABELS, operationMeta } from './format';
 import { DEFAULT_ARRAY_CAPACITY, DEFAULT_QUEUE_CAPACITY } from './scene';
+import type { Primitive, VarKind } from './values';
 import type {
   Area,
   CallFrame,
   Frame,
-  FrameStep,
+  FrameExec,
   GraphEdge,
   GraphNode,
   Highlight,
@@ -12,17 +13,19 @@ import type {
   OperationType,
   PlanItem,
   QueueKind,
+  LoopState,
   RecursionPlan,
+  RuntimeValue,
   Scene,
-  StepStatus,
   TreeNode,
+  VarDef,
   ValueItem,
 } from './types';
 
 export const EXPORT_APP_ID = 'ds-visualizer';
-export const EXPORT_VERSION = 3;
+export const EXPORT_VERSION = 4;
 /** 导入时仍接受旧版本（v1 没有容量、队列类型、树、图；v2 的递归依赖树）。 */
-export const SUPPORTED_VERSIONS: ReadonlySet<number> = new Set([1, 2, EXPORT_VERSION]);
+export const SUPPORTED_VERSIONS: ReadonlySet<number> = new Set([1, 2, 3, EXPORT_VERSION]);
 
 const MAX_IMPORT_BYTES = 8 * 1024 * 1024;
 const MAX_FRAMES = 3000;
@@ -31,7 +34,17 @@ const MAX_TREE_NODES = 64;
 const MAX_GRAPH_NODES = 64;
 const MAX_GRAPH_EDGES = 200;
 const MAX_CALLS = 300;
-const MAX_PLAN_ITEMS = 8;
+const MAX_PLAN_ITEMS = 12;
+const MAX_PLAN_VARS = 12;
+const MAX_BLOCK_LINES = 8;
+const MAX_LOOP_DEPTH = 2;
+const VAR_KINDS: ReadonlySet<VarKind> = new Set<VarKind>([
+  'number',
+  'string',
+  'boolean',
+  'numbers',
+  'strings',
+]);
 const MAX_PLAN_CALL_ARGS = 6;
 const MAX_STRING = 200;
 const MAX_DESCRIPTION = 1000;
@@ -50,7 +63,6 @@ const OPERATION_TYPES: ReadonlySet<string> = new Set<OperationType>(
   Object.keys(OPERATION_LABELS) as OperationType[],
 );
 const QUEUE_KINDS: ReadonlySet<string> = new Set<QueueKind>(['simple', 'deque', 'circular']);
-const STEP_STATUSES: ReadonlySet<string> = new Set<StepStatus>(['pending', 'active', 'done']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -94,37 +106,53 @@ function parseStringArray(raw: unknown, limit: number): string[] | null {
   return values;
 }
 
-function parseSteps(raw: unknown): FrameStep[] | null | undefined {
-  if (raw === undefined) return undefined;
-  if (!Array.isArray(raw) || raw.length > MAX_PLAN_ITEMS) return null;
-  const steps: FrameStep[] = [];
-  for (const entry of raw) {
-    if (!isRecord(entry)) return null;
-    const { id, label, kind, status, args, returnValue, note } = entry;
-    if (!isString(id, 80) || id.length === 0) return null;
-    if (!isString(label, 120)) return null;
-    if (kind !== 'block' && kind !== 'call') return null;
-    if (typeof status !== 'string' || !STEP_STATUSES.has(status)) return null;
-    const parsedArgs = parseStringArray(args, MAX_PLAN_CALL_ARGS);
-    if (parsedArgs === null) return null;
-    if (returnValue !== undefined && returnValue !== null && !isString(returnValue, 120)) return null;
-    if (note !== undefined && !isString(note, 200)) return null;
-    steps.push({
-      id,
-      label,
-      kind,
-      status: status as StepStatus,
-      ...(parsedArgs.length > 0 ? { args: parsedArgs } : {}),
-      ...(returnValue !== undefined ? { returnValue: returnValue as string | null } : {}),
-      ...(note !== undefined ? { note } : {}),
-    });
+function parseRuntimeValue(raw: unknown): RuntimeValue | null | undefined {
+  if (typeof raw === 'number' || typeof raw === 'string' || typeof raw === 'boolean') return raw;
+  if (isRecord(raw) && isString(raw.ref, 40)) return { ref: raw.ref };
+  return undefined;
+}
+
+function parseVars(raw: unknown): Record<string, RuntimeValue> | null {
+  if (!isRecord(raw)) return null;
+  const vars: Record<string, RuntimeValue> = {};
+  for (const [name, value] of Object.entries(raw)) {
+    const parsed = parseRuntimeValue(value);
+    if (parsed === null || parsed === undefined) return null;
+    vars[name] = parsed;
   }
-  return steps;
+  return vars;
+}
+
+function parseExec(raw: unknown): FrameExec | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!isRecord(raw)) return undefined;
+  const { path, index, line, loops, waiting } = raw;
+  if (!Array.isArray(path) || !path.every((entry) => isString(entry, 80))) return undefined;
+  if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return undefined;
+  if (typeof line !== 'number' || !Number.isInteger(line) || line < 0) return undefined;
+  if (!isRecord(loops)) return undefined;
+  const parsedLoops: Record<string, LoopState> = {};
+  for (const [key, value] of Object.entries(loops)) {
+    if (!isRecord(value)) return undefined;
+    const { from, to, i } = value;
+    if (typeof from !== 'number' || typeof to !== 'number' || typeof i !== 'number') {
+      return undefined;
+    }
+    parsedLoops[key] = { from, to, i };
+  }
+  if (typeof waiting !== 'boolean') return undefined;
+  return {
+    path: path as string[],
+    index,
+    line,
+    loops: parsedLoops,
+    waiting,
+  };
 }
 
 function parseCallFrame(raw: unknown, index: number): CallFrame | null {
   if (!isRecord(raw)) return null;
-  const { id, fn, args, steps, ordinal, cursor, ended } = raw;
+  const { id, fn, args, ordinal, vars, exec, ended } = raw;
   if (!isString(id, 80) || id.length === 0) return null;
   if (!isString(fn, 80) || fn.trim().length === 0) return null;
   if (!Array.isArray(args) || args.length > MAX_PLAN_CALL_ARGS) return null;
@@ -133,34 +161,52 @@ function parseCallFrame(raw: unknown, index: number): CallFrame | null {
     if (!isString(arg, 120) || arg.length === 0) return null;
     parsedArgs.push(arg);
   }
-  const parsedSteps = parseSteps(steps);
-  if (parsedSteps === null) return null;
+  const parsedVars = vars === undefined ? undefined : parseVars(vars);
+  if (parsedVars === null) return null;
+  const parsedExec = parseExec(exec);
+  if (parsedExec === null) return null;
   if (ordinal !== undefined && (typeof ordinal !== 'number' || !Number.isInteger(ordinal))) return null;
-  if (cursor !== undefined && (typeof cursor !== 'number' || !Number.isInteger(cursor))) return null;
   if (ended !== undefined && typeof ended !== 'boolean') return null;
   return {
     id,
     fn,
     args: parsedArgs,
     depth: index + 1,
-    ...(parsedSteps ? { steps: parsedSteps } : {}),
+    ...(parsedVars ? { vars: parsedVars } : {}),
     ...(ordinal !== undefined ? { ordinal } : {}),
-    ...(cursor !== undefined ? { cursor } : {}),
+    ...(parsedExec ? { exec: parsedExec } : {}),
     ...(ended !== undefined ? { ended } : {}),
   };
 }
 
-function parsePlanItem(raw: unknown): PlanItem | null {
+function parsePlanItem(raw: unknown, depth = 0): PlanItem | null {
   if (!isRecord(raw)) return null;
-  const { id, label, kind, note } = raw;
+  const { id, label, kind } = raw;
   if (!isString(id, 80) || id.length === 0) return null;
   if (!isString(label, 120) || label.trim().length === 0) return null;
-  if (kind === 'call') {
-    return { kind: 'call', id, label };
-  }
+
   if (kind === 'block') {
-    if (note !== undefined && !isString(note, 200)) return null;
-    return { kind: 'block', id, label, ...(note !== undefined ? { note } : {}) };
+    const code = parseStringArray(raw.code, MAX_BLOCK_LINES);
+    if (!code || code.length === 0) return null;
+    return { kind: 'block', id, label, code };
+  }
+  if (kind === 'call') {
+    const args = parseStringArray(raw.args, MAX_PLAN_CALL_ARGS);
+    if (!args) return null;
+    return { kind: 'call', id, label, args };
+  }
+  if (kind === 'loop') {
+    if (depth >= MAX_LOOP_DEPTH) return null;
+    const { varName, from, to, body } = raw;
+    if (!isString(varName, 40) || !isString(from, 200) || !isString(to, 200)) return null;
+    if (!Array.isArray(body) || body.length > MAX_PLAN_ITEMS) return null;
+    const parsedBody: PlanItem[] = [];
+    for (const entry of body) {
+      const item = parsePlanItem(entry, depth + 1);
+      if (!item) return null;
+      parsedBody.push(item);
+    }
+    return { kind: 'loop', id, label, varName, from, to, body: parsedBody };
   }
   return null;
 }
@@ -168,8 +214,18 @@ function parsePlanItem(raw: unknown): PlanItem | null {
 function parseRecursionPlan(raw: unknown): RecursionPlan | null | undefined {
   if (raw === undefined || raw === null) return null;
   if (!isRecord(raw)) return undefined;
-  const { fn, items } = raw;
+  const { fn, vars, items } = raw;
   if (!isString(fn, 80) || fn.trim().length === 0) return undefined;
+  if (!Array.isArray(vars) || vars.length > MAX_PLAN_VARS) return undefined;
+  const parsedVars: VarDef[] = [];
+  for (const entry of vars) {
+    if (!isRecord(entry)) return undefined;
+    const { name, kind, initial, isParam } = entry;
+    if (!isString(name, 40) || !isString(initial, 200)) return undefined;
+    if (typeof kind !== 'string' || !VAR_KINDS.has(kind as VarKind)) return undefined;
+    if (typeof isParam !== 'boolean') return undefined;
+    parsedVars.push({ name, kind: kind as VarKind, initial, isParam });
+  }
   if (!Array.isArray(items) || items.length === 0 || items.length > MAX_PLAN_ITEMS) return undefined;
   const parsedItems: PlanItem[] = [];
   for (const entry of items) {
@@ -177,7 +233,25 @@ function parseRecursionPlan(raw: unknown): RecursionPlan | null | undefined {
     if (!item) return undefined;
     parsedItems.push(item);
   }
-  return { fn, items: parsedItems };
+  return { fn, vars: parsedVars, items: parsedItems };
+}
+
+function parseHeap(raw: unknown): Record<string, Primitive[]> | null {
+  if (raw === undefined) return {};
+  if (!isRecord(raw)) return null;
+  const heap: Record<string, Primitive[]> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!Array.isArray(value) || value.length > 200) return null;
+    const list: Primitive[] = [];
+    for (const item of value) {
+      if (typeof item !== 'number' && typeof item !== 'string' && typeof item !== 'boolean') {
+        return null;
+      }
+      list.push(item);
+    }
+    heap[key] = list;
+  }
+  return heap;
 }
 
 function parseReturnLog(raw: unknown): Scene['returnLog'] | undefined {
@@ -360,6 +434,8 @@ function parseScene(raw: unknown): Scene | null {
   const parsedStack = parseValueItems(stack, MAX_ITEMS_PER_STRUCTURE);
   const parsedQueue = parseValueItems(queue, MAX_ITEMS_PER_STRUCTURE);
   const parsedCalls = parseCalls(callStack);
+  const parsedHeap = parseHeap(raw.heap);
+  if (!parsedHeap) return null;
   const matrixRows = parseCount(raw.matrixRows, 0, 0, 12);
   const matrixCols = parseCount(raw.matrixCols, 0, 0, 12);
   if (matrixRows === null || matrixCols === null) return null;
@@ -447,6 +523,7 @@ function parseScene(raw: unknown): Scene | null {
     graphNodes,
     graphEdges,
     callStack: parsedCalls,
+    heap: parsedHeap,
     recursionPlan,
     callCount,
     returnLog,

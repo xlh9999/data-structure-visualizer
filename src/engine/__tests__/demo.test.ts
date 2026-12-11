@@ -70,7 +70,7 @@ describe('内置示例', () => {
 
     const startFrame = history.frames[startIndex]!;
     expect(startFrame.scene.callStack[0]?.fn).toBe('sum');
-    expect(startFrame.scene.callStack[0]?.steps?.map((step) => step.label)).toEqual([
+    expect(startFrame.scene.recursionPlan?.items.map((item) => item.label)).toEqual([
       '代码块1',
       '递归调用1',
       '代码块2',

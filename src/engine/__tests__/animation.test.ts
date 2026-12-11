@@ -8,9 +8,11 @@ import type { Operation, Scene } from '../types';
 
 const PLAN: RecursionPlan = {
   fn: 'sum',
+  vars: [{ name: 'n', kind: 'number', initial: '3', isParam: true }],
   items: [
-    { kind: 'block', id: 'b1', label: '代码块1' },
-    { kind: 'call', id: 'c1', label: '递归调用1' },
+    { kind: 'block', id: 'b1', label: '代码块1', code: ['n = n - 1'] },
+    { kind: 'call', id: 'c1', label: '递归调用1', args: ['n'] },
+    { kind: 'block', id: 'b2', label: '代码块2', code: ['n = n + 1'] },
   ],
 };
 
@@ -310,7 +312,7 @@ describe('树、图与递归动画阶段', () => {
     const block = mustApply(start, { type: 'recursion:step' });
     const blockPlan = planAnimation(start, block);
     expect(keys(blockPlan)).toEqual(['update']);
-    expect(phase(blockPlan, 'update').label).toContain('执行 代码块1');
+    expect(phase(blockPlan, 'update').label).toContain('代码块1');
 
     const child = mustApply(block, { type: 'recursion:step' });
     const childPlan = planAnimation(block, child);
@@ -335,10 +337,7 @@ describe('树、图与递归动画阶段', () => {
       callStack: [
         {
           ...frame,
-          cursor: 0,
-          steps: frame.steps!.map((entry, index) =>
-            index === 0 ? { ...entry, status: 'done' as const } : entry,
-          ),
+          exec: { ...frame.exec!, index: 1, line: 0 },
         },
       ],
     };

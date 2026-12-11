@@ -1,3 +1,5 @@
+import type { Primitive, VarKind } from './values';
+
 /** 数据结构沙盒的领域模型：所有帧都是不可变快照。 */
 
 export interface ValueItem {
@@ -9,57 +11,91 @@ export type Area = 'array' | 'matrix' | 'stack' | 'queue' | 'tree' | 'graph' | '
 
 export type QueueKind = 'simple' | 'deque' | 'circular';
 
-export type StepStatus = 'pending' | 'active' | 'done';
 
-/** 递归函数体里的一项：普通代码块，或一次递归调用。 */
+/** 变量在栈帧里的存储形式：基本类型存值，列表存一个指向堆的引用。 */
+export type RuntimeValue = Primitive | { readonly ref: string };
+
+/**
+ * 函数变量：参数参与递归传值；局部变量在每一层进入时按初值新建。
+ */
+export interface VarDef {
+  readonly name: string;
+  readonly kind: VarKind;
+  readonly initial: string;
+  readonly isParam: boolean;
+}
+
+/** 递归函数体里的一项。 */
 export type PlanItem =
   | {
       readonly kind: 'block';
       readonly id: string;
       readonly label: string;
-      /** 用户写的说明文字（可选）。 */
-      readonly note?: string;
+      /** 一块代码 = 若干行语句，推进一步执行一行。 */
+      readonly code: readonly string[];
     }
   | {
       readonly kind: 'call';
       readonly id: string;
       readonly label: string;
+      /** 按参数顺序给出的实参表达式。 */
+      readonly args: readonly string[];
+    }
+  | {
+      readonly kind: 'loop';
+      readonly id: string;
+      readonly label: string;
+      /** for (i = from; i < to; i++) —— 左闭右开。 */
+      readonly varName: string;
+      readonly from: string;
+      readonly to: string;
+      readonly body: readonly PlanItem[];
     };
 
 /**
- * 用户定义的递归函数：只有函数名和「进入函数后按什么顺序做什么」。
- * 什么时候停止递归由用户手动决定，不需要写终止条件或返回值表达式。
+ * 用户定义的递归函数：函数名 + 变量表 + 进入后按顺序执行的步骤。
+ * 什么时候停止递归由用户在运行时决定。
  */
 export interface RecursionPlan {
   readonly fn: string;
-  /** 进入函数后按顺序执行的代码块与递归调用。 */
+  readonly vars: readonly VarDef[];
   readonly items: readonly PlanItem[];
 }
 
-/** 栈帧里某一项的运行状态。 */
-export interface FrameStep {
-  readonly id: string;
-  readonly label: string;
-  readonly kind: 'block' | 'call';
-  readonly status: StepStatus;
-  /** 递归调用：子调用返回后带回的值。 */
-  readonly returnValue?: string | null;
-  readonly note?: string;
+/** 一个循环在某一帧里的状态。 */
+export interface LoopState {
+  readonly from: number;
+  readonly to: number;
+  readonly i: number;
+}
+
+/**
+ * 栈帧的执行位置：path 是「当前所在的循环体」id 链（根层级为空），
+ * index 是当前容器里的第几项，line 是代码块里的第几行。
+ */
+export interface FrameExec {
+  readonly path: readonly string[];
+  readonly index: number;
+  readonly line: number;
+  readonly loops: Readonly<Record<string, LoopState>>;
+  /** 已经压入子调用，正在等它返回。 */
+  readonly waiting: boolean;
 }
 
 export interface CallFrame {
   readonly id: string;
   readonly fn: string;
+  /** 手动 call 帧的参数（递归帧为空，参数在 vars 里）。 */
   readonly args: readonly string[];
   /** 1 表示栈底。 */
   readonly depth: number;
-  /** 递归帧：第几次调用（全局序号，从 1 开始）。手动 call 的帧没有这一项。 */
+  /** 递归帧：第几次调用（全局序号，从 1 开始）。 */
   readonly ordinal?: number;
-  /** 递归帧：函数体各项的执行状态。普通 call 帧没有这一项。 */
-  readonly steps?: readonly FrameStep[];
-  /** 递归帧：正在执行（或刚执行完）的那一项的下标，-1 表示还没开始。 */
-  readonly cursor?: number;
-  /** 递归帧：用户手动结束了这一层，剩余步骤不再执行。 */
+  /** 递归帧：这一层的变量快照（列表是引用，显示时再取堆）。 */
+  readonly vars?: Readonly<Record<string, RuntimeValue>>;
+  /** 递归帧：执行位置；手动帧没有。 */
+  readonly exec?: FrameExec;
+  /** 递归帧：用户手动结束了这一层。 */
   readonly ended?: boolean;
 }
 
@@ -198,6 +234,8 @@ export interface Scene {
   readonly graphNodes: readonly GraphNode[];
   readonly graphEdges: readonly GraphEdge[];
   readonly callStack: readonly CallFrame[];
+  /** 列表变量的存放区：帧里只存引用，真正的数组在这里，体现「传引用」。 */
+  readonly heap: Readonly<Record<string, readonly Primitive[]>>;
   /** 用户定义的递归函数；没有定义时为 null。 */
   readonly recursionPlan: RecursionPlan | null;
   /** 已经发生过多少次递归调用（用于给每次调用编号）。 */

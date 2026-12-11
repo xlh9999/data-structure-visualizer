@@ -5,10 +5,14 @@ import type { History, Operation, RecursionPlan } from './types';
 /** 示例里用的递归函数：先执行代码块1，再递归调用，最后执行代码块2。 */
 export const DEMO_RECURSION_PLAN: RecursionPlan = {
   fn: 'sum',
+  vars: [
+    { name: 'n', kind: 'number', initial: '4', isParam: true },
+    { name: 'total', kind: 'number', initial: '0', isParam: false },
+  ],
   items: [
-    { kind: 'block', id: 'b1', label: '代码块1', note: '进入函数后先做的事' },
-    { kind: 'call', id: 'c1', label: '递归调用1' },
-    { kind: 'block', id: 'b2', label: '代码块2', note: '递归返回后接着做的事' },
+    { kind: 'block', id: 'b1', label: '代码块1', code: ['total = total + n'] },
+    { kind: 'call', id: 'c1', label: '递归调用1', args: ['n - 1'] },
+    { kind: 'block', id: 'b2', label: '代码块2', code: ['total = total + 1'] },
   ],
 };
 
