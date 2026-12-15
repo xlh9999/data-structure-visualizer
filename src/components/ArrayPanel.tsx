@@ -1,8 +1,9 @@
 import { fitSvgLabel } from '../engine/format';
+import type { ArrayInstance } from '../engine/types';
 import { useElementWidth } from '../hooks/useElementWidth';
 import { useRenderList } from '../hooks/useRenderList';
 import { elementPhase, fxClass } from './panelTypes';
-import type { PanelProps } from './panelTypes';
+import type { InstancePanelProps } from './panelTypes';
 import { EmptyState, VizCard } from './VizCard';
 
 const SLOT_W = 56;
@@ -13,8 +14,14 @@ const PAD = 18;
 const TOP = 78;
 const HEIGHT = 170;
 
-export function ArrayPanel({ scene, diff, phase, holdMs }: PanelProps) {
-  const render = useRenderList(scene.array, holdMs);
+export function ArrayPanel({
+  instance,
+  diff,
+  phase,
+  holdMs,
+  highlightIds,
+}: InstancePanelProps<ArrayInstance>) {
+  const render = useRenderList(instance.items, holdMs);
   const { ref, width } = useElementWidth<HTMLDivElement>();
 
   const liftedIds = phase?.lifted ?? [];
@@ -25,26 +32,26 @@ export function ArrayPanel({ scene, diff, phase, holdMs }: PanelProps) {
     return a.index - b.index;
   });
 
-  const slots = Math.max(scene.arrayCapacity, scene.array.length, 1);
+  const slots = Math.max(instance.capacity, instance.items.length, 1);
   const contentWidth = PAD * 2 + slots * SLOT_W + Math.max(slots - 1, 0) * GAP;
   const svgWidth = Math.max(width || 640, contentWidth, 260);
 
-  const added = new Set(diff.array.added);
-  const changed = new Set(diff.array.changed);
-  const highlightIds = new Set(scene.highlight?.area === 'array' ? scene.highlight.ids : []);
-  const isEmpty = scene.array.length === 0 && ordered.length === 0;
+  const added = new Set(diff?.list.added ?? []);
+  const changed = new Set(diff?.list.changed ?? []);
+  const highlighted = new Set(highlightIds);
+  const isEmpty = instance.items.length === 0 && ordered.length === 0;
 
   return (
     <VizCard
       tone="array"
-      title="数组"
-      badge={`长度 ${scene.array.length} / 容量 ${scene.arrayCapacity}`}
+      title={instance.name}
+      badge={`长度 ${instance.items.length} / 容量 ${instance.capacity}`}
       hint="按下标访问 · 索引从 0 开始 · 虚线格是剩余容量"
     >
       <div className="viz-body" ref={ref}>
         {isEmpty ? (
           <EmptyState
-            title="数组还是空的"
+            title={`${instance.name} 还是空的`}
             hint="在右侧输入若干值，点击「设置数组」；之后可以直接「末尾追加」，直到数组装满。"
           />
         ) : (
@@ -54,7 +61,7 @@ export function ArrayPanel({ scene, diff, phase, holdMs }: PanelProps) {
               height={HEIGHT}
               viewBox={`0 0 ${svgWidth} ${HEIGHT}`}
               role="img"
-              aria-label={`数组，${scene.array.length} 个元素，容量 ${scene.arrayCapacity}`}
+              aria-label={`${instance.name}，${instance.items.length} 个元素，容量 ${instance.capacity}`}
             >
               <line
                 x1={PAD - 2}
@@ -88,7 +95,7 @@ export function ArrayPanel({ scene, diff, phase, holdMs }: PanelProps) {
                 const classes = ['cell'];
                 if (!entry.exiting && added.has(id)) classes.push('is-added');
                 if (!entry.exiting && changed.has(id)) classes.push('is-changed');
-                if (!entry.exiting && highlightIds.has(id)) classes.push('is-highlighted');
+                if (!entry.exiting && highlighted.has(id)) classes.push('is-highlighted');
                 if (state.hidden) classes.push('is-hidden');
                 if (state.lane > 0) classes.push(`is-lifted-${state.lane}`);
                 if (state.focused) classes.push('is-focus');

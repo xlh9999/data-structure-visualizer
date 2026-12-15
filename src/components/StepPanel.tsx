@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { diffScene } from '../engine/diff';
-import { areaOfOperation } from '../engine/format';
+import { areaOfOperationType } from '../engine/format';
 import { getCurrentFrame } from '../engine/history';
 import type { Area } from '../engine/types';
 import { useAppStore } from '../store/useAppStore';
@@ -22,7 +22,7 @@ export function StepPanel() {
     [previous, frame],
   );
   const operation = frame.scene.operation;
-  const area = operation ? areaOfOperation(operation.type) : null;
+  const area = operation ? areaOfOperationType(operation.type) : null;
 
   useEffect(() => {
     if (listOpen) {
@@ -79,7 +79,7 @@ export function StepPanel() {
         <div className="step-list" id="step-history">
           {history.frames.map((item, index) => {
             const itemOperation = item.scene.operation;
-            const itemArea = itemOperation ? areaOfOperation(itemOperation.type) : null;
+            const itemArea = itemOperation ? areaOfOperationType(itemOperation.type) : null;
             const current = index === history.pointer;
             return (
               <button

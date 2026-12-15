@@ -1,5 +1,6 @@
 import { createHistory, executeOperation, getCurrentFrame } from './history';
 import { runRecursion } from './recursion';
+import { DEFAULT_INSTANCE_IDS } from './scene';
 import type { History, Operation, RecursionPlan } from './types';
 
 /** 示例里用的递归函数：先执行代码块1，再递归调用，最后执行代码块2。 */
@@ -16,32 +17,42 @@ export const DEMO_RECURSION_PLAN: RecursionPlan = {
   ],
 };
 
+const ARRAY = DEFAULT_INSTANCE_IDS.array;
+const MATRIX = DEFAULT_INSTANCE_IDS.matrix;
+const STACK = DEFAULT_INSTANCE_IDS.stack;
+const QUEUE = DEFAULT_INSTANCE_IDS.queue;
+const TREE = DEFAULT_INSTANCE_IDS.tree;
+const GRAPH = DEFAULT_INSTANCE_IDS.graph;
+
 /** 示例中固定的操作序列；递归开始后会自动推进若干步。 */
 export const DEMO_STEPS: readonly Operation[] = [
   { type: 'note', text: '示例路线：数组 → 栈 → 队列 → 树 → 图 → 递归。' },
-  { type: 'array:set', values: '3, 1, 4', capacity: 6 },
-  { type: 'array:append', value: '5' },
-  { type: 'array:insert', index: 2, value: '9' },
-  { type: 'array:swap', i: 0, j: 3 },
-  { type: 'array:update', index: 4, value: '8' },
-  { type: 'array:delete', index: 1 },
-  { type: 'stack:push', value: 'A' },
-  { type: 'stack:push', value: 'B' },
-  { type: 'stack:peek' },
-  { type: 'stack:pop' },
-  { type: 'queue:enqueue', value: '任务一' },
-  { type: 'queue:enqueue', value: '任务二' },
-  { type: 'queue:configure', kind: 'deque' },
-  { type: 'queue:pushFront', value: '任务零' },
-  { type: 'queue:dequeue' },
-  { type: 'queue:configure', kind: 'circular', capacity: 4 },
-  { type: 'queue:enqueue', value: '任务三' },
-  { type: 'tree:set', values: 'A, B, C, D, E, F, G' },
-  { type: 'tree:insert', value: '' },
-  { type: 'graph:addNode', value: 'S' },
-  { type: 'graph:addNode', value: 'A' },
-  { type: 'graph:addNode', value: 'B' },
-  { type: 'graph:addNode', value: 'C' },
+  { type: 'array:set', target: ARRAY, values: '3, 1, 4', capacity: 6 },
+  { type: 'array:append', target: ARRAY, value: '5' },
+  { type: 'array:insert', target: ARRAY, index: 2, value: '9' },
+  { type: 'array:swap', target: ARRAY, i: 0, j: 3 },
+  { type: 'array:update', target: ARRAY, index: 4, value: '8' },
+  { type: 'array:delete', target: ARRAY, index: 1 },
+  { type: 'instance:add', kind: 'array', name: '数组 2' },
+  { type: 'array:set', target: 'n7', values: '7, 8', capacity: 4 },
+  { type: 'stack:push', target: STACK, value: 'A' },
+  { type: 'stack:push', target: STACK, value: 'B' },
+  { type: 'stack:peek', target: STACK },
+  { type: 'stack:pop', target: STACK },
+  { type: 'queue:enqueue', target: QUEUE, value: '任务一' },
+  { type: 'queue:enqueue', target: QUEUE, value: '任务二' },
+  { type: 'queue:configure', target: QUEUE, kind: 'deque' },
+  { type: 'queue:pushFront', target: QUEUE, value: '任务零' },
+  { type: 'queue:dequeue', target: QUEUE },
+  { type: 'queue:configure', target: QUEUE, kind: 'circular', capacity: 4 },
+  { type: 'queue:enqueue', target: QUEUE, value: '任务三' },
+  { type: 'matrix:set', target: MATRIX, rows: 2, cols: 3, values: '1 2 3 4 5 6' },
+  { type: 'tree:set', target: TREE, values: 'A, B, C, D, E, F, G' },
+  { type: 'tree:insert', target: TREE, value: '' },
+  { type: 'graph:addNode', target: GRAPH, value: 'S' },
+  { type: 'graph:addNode', target: GRAPH, value: 'A' },
+  { type: 'graph:addNode', target: GRAPH, value: 'B' },
+  { type: 'graph:addNode', target: GRAPH, value: 'C' },
   { type: 'recursion:define', plan: DEMO_RECURSION_PLAN },
   { type: 'recursion:start' },
 ];
@@ -74,11 +85,14 @@ export function buildDemoHistory(): History {
   }
 
   const idOf = (value: string): string =>
-    getCurrentFrame(history).scene.graphNodes.find((node) => node.value === value)?.id ?? '';
+    getCurrentFrame(history).scene.graphs
+      .find((item) => item.id === GRAPH)
+      ?.nodes.find((node) => node.value === value)?.id ?? '';
 
   for (const edge of DEMO_GRAPH_EDGES) {
     const result = executeOperation(history, {
       type: 'graph:addEdge',
+      target: GRAPH,
       from: idOf(edge.from),
       to: idOf(edge.to),
       directed: edge.directed,

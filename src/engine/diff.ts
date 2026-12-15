@@ -1,6 +1,15 @@
-import { formatCall, frameLabel, QUEUE_KIND_LABELS, quote } from './format';
+import { formatCall, frameLabel, quote } from './format';
 import { queueSlotItems } from './queue';
-import type { CallFrame, GraphEdge, GraphNode, Scene, TreeNode, ValueItem } from './types';
+import { INSTANCE_KINDS } from './scene';
+import type {
+  CallFrame,
+  GraphEdge,
+  GraphNode,
+  InstanceKind,
+  Scene,
+  TreeNode,
+  ValueItem,
+} from './types';
 
 export interface ListDiff {
   readonly added: readonly string[];
@@ -31,17 +40,47 @@ export interface GraphDiff {
   readonly edgesRemoved: readonly string[];
 }
 
-export interface SceneDiff {
-  readonly array: ListDiff;
-  readonly matrix: ListDiff;
-  readonly stack: ListDiff;
-  readonly queue: ListDiff;
-  readonly calls: CallDiff;
+const EMPTY_LIST: ListDiff = {
+  added: [],
+  removed: [],
+  moved: [],
+  changed: [],
+  movedDetails: [],
+};
+
+const EMPTY_TREE: TreeDiff = { added: [], removed: [], changed: [] };
+
+const EMPTY_GRAPH: GraphDiff = {
+  nodesAdded: [],
+  nodesRemoved: [],
+  nodesChanged: [],
+  edgesAdded: [],
+  edgesRemoved: [],
+};
+
+/** 单个实例在前后两帧之间的差异。 */
+export interface InstanceDiff {
+  readonly kind: InstanceKind;
+  readonly id: string;
+  readonly name: string;
+  /** 实例是本步新建的。 */
+  readonly created: boolean;
+  /** 实例是本步删除的。 */
+  readonly deleted: boolean;
+  readonly renamed: boolean;
+  /** 数组 / 二维数组 / 栈 / 队列的元素差异。 */
+  readonly list: ListDiff;
   readonly tree: TreeDiff;
   readonly graph: GraphDiff;
-  readonly arrayCapacityChanged: boolean;
-  readonly matrixConfigChanged: boolean;
-  readonly queueConfigChanged: boolean;
+  /** 容量、行列数、队列类型这类配置变化。 */
+  readonly configChanged: boolean;
+  readonly hasChanges: boolean;
+}
+
+export interface SceneDiff {
+  /** 按实例 id 索引的差异；只包含前后两帧出现过的实例。 */
+  readonly instances: ReadonlyMap<string, InstanceDiff>;
+  readonly calls: CallDiff;
   readonly hasChanges: boolean;
   /** 面向用户的中文变化摘要。 */
   readonly summary: readonly string[];
@@ -59,7 +98,9 @@ function diffList(
     previousIndex.set(item.id, index);
     previousById.set(item.id, item);
   }
-  const nextIds = new Set(next.filter((item): item is ValueItem => Boolean(item)).map((item) => item.id));
+  const nextIds = new Set(
+    next.filter((item): item is ValueItem => Boolean(item)).map((item) => item.id),
+  );
 
   const added: string[] = [];
   const moved: string[] = [];
@@ -100,7 +141,11 @@ function diffCalls(previous: readonly CallFrame[], next: readonly CallFrame[]): 
   for (const frame of next) {
     const before = previousById.get(frame.id);
     if (!before) continue;
-    const beforeState = JSON.stringify([before.vars ?? null, before.exec ?? null, before.ended ?? null]);
+    const beforeState = JSON.stringify([
+      before.vars ?? null,
+      before.exec ?? null,
+      before.ended ?? null,
+    ]);
     const nextState = JSON.stringify([frame.vars ?? null, frame.exec ?? null, frame.ended ?? null]);
     if (beforeState !== nextState) updated.push(frame.id);
   }
@@ -155,103 +200,225 @@ function diffGraph(
   };
 }
 
-function collectValueSummary(label: string, diff: ListDiff, summary: string[]): boolean {
-  let changed = false;
-  if (diff.added.length > 0) {
-    summary.push(`${label}新增 ${diff.added.length} 个元素`);
-    changed = true;
+export function listChanged(diff: ListDiff): boolean {
+  return (
+    diff.added.length > 0 ||
+    diff.removed.length > 0 ||
+    diff.moved.length > 0 ||
+    diff.changed.length > 0
+  );
+}
+
+function treeChanged(diff: TreeDiff): boolean {
+  return diff.added.length > 0 || diff.removed.length > 0 || diff.changed.length > 0;
+}
+
+function graphChanged(diff: GraphDiff): boolean {
+  return (
+    diff.nodesAdded.length > 0 ||
+    diff.nodesRemoved.length > 0 ||
+    diff.nodesChanged.length > 0 ||
+    diff.edgesAdded.length > 0 ||
+    diff.edgesRemoved.length > 0
+  );
+}
+
+/** 某个类型在某一帧里的实例 id 集合。 */
+function idsOf(scene: Scene, kind: InstanceKind): string[] {
+  switch (kind) {
+    case 'array':
+      return scene.arrays.map((item) => item.id);
+    case 'matrix':
+      return scene.matrices.map((item) => item.id);
+    case 'stack':
+      return scene.stacks.map((item) => item.id);
+    case 'queue':
+      return scene.queues.map((item) => item.id);
+    case 'tree':
+      return scene.trees.map((item) => item.id);
+    case 'graph':
+      return scene.graphs.map((item) => item.id);
   }
-  if (diff.removed.length > 0) {
-    summary.push(`${label}移除 ${diff.removed.length} 个元素`);
-    changed = true;
+}
+
+/** 计算单个实例的差异；kind 决定要比哪些字段。 */
+function diffInstance(
+  kind: InstanceKind,
+  id: string,
+  previous: Scene,
+  next: Scene,
+): InstanceDiff {
+  let list: ListDiff = EMPTY_LIST;
+  let tree: TreeDiff = EMPTY_TREE;
+  let graph: GraphDiff = EMPTY_GRAPH;
+  let configChanged = false;
+  let created = false;
+  let deleted = false;
+  let renamed = false;
+  let name = '';
+
+  switch (kind) {
+    case 'array': {
+      const before = previous.arrays.find((item) => item.id === id);
+      const after = next.arrays.find((item) => item.id === id);
+      created = !before && Boolean(after);
+      deleted = Boolean(before) && !after;
+      name = (after ?? before)?.name ?? '';
+      renamed = Boolean(before && after && before.name !== after.name);
+      list = diffList(before?.items ?? [], after?.items ?? []);
+      configChanged = Boolean(before && after && before.capacity !== after.capacity);
+      break;
+    }
+    case 'matrix': {
+      const before = previous.matrices.find((item) => item.id === id);
+      const after = next.matrices.find((item) => item.id === id);
+      created = !before && Boolean(after);
+      deleted = Boolean(before) && !after;
+      name = (after ?? before)?.name ?? '';
+      renamed = Boolean(before && after && before.name !== after.name);
+      list = diffList(before?.cells ?? [], after?.cells ?? []);
+      configChanged = Boolean(
+        before && after && (before.rows !== after.rows || before.cols !== after.cols),
+      );
+      break;
+    }
+    case 'stack': {
+      const before = previous.stacks.find((item) => item.id === id);
+      const after = next.stacks.find((item) => item.id === id);
+      created = !before && Boolean(after);
+      deleted = Boolean(before) && !after;
+      name = (after ?? before)?.name ?? '';
+      renamed = Boolean(before && after && before.name !== after.name);
+      list = diffList(before?.items ?? [], after?.items ?? []);
+      break;
+    }
+    case 'queue': {
+      const before = previous.queues.find((item) => item.id === id);
+      const after = next.queues.find((item) => item.id === id);
+      created = !before && Boolean(after);
+      deleted = Boolean(before) && !after;
+      name = (after ?? before)?.name ?? '';
+      renamed = Boolean(before && after && before.name !== after.name);
+      list = diffList(before ? queueSlotItems(before) : [], after ? queueSlotItems(after) : []);
+      configChanged = Boolean(
+        before && after && (before.kind !== after.kind || before.capacity !== after.capacity),
+      );
+      break;
+    }
+    case 'tree': {
+      const before = previous.trees.find((item) => item.id === id);
+      const after = next.trees.find((item) => item.id === id);
+      created = !before && Boolean(after);
+      deleted = Boolean(before) && !after;
+      name = (after ?? before)?.name ?? '';
+      renamed = Boolean(before && after && before.name !== after.name);
+      tree = diffTree(before?.nodes ?? [], after?.nodes ?? []);
+      break;
+    }
+    case 'graph': {
+      const before = previous.graphs.find((item) => item.id === id);
+      const after = next.graphs.find((item) => item.id === id);
+      created = !before && Boolean(after);
+      deleted = Boolean(before) && !after;
+      name = (after ?? before)?.name ?? '';
+      renamed = Boolean(before && after && before.name !== after.name);
+      graph = diffGraph(
+        before?.nodes ?? [],
+        after?.nodes ?? [],
+        before?.edges ?? [],
+        after?.edges ?? [],
+      );
+      break;
+    }
   }
-  if (diff.moved.length > 0) {
-    summary.push(`${label}移动 ${diff.moved.length} 个元素`);
-    changed = true;
-  }
-  if (diff.changed.length > 0) {
-    summary.push(`${label}修改 ${diff.changed.length} 个元素`);
-    changed = true;
-  }
-  return changed;
+
+  const hasChanges =
+    created ||
+    deleted ||
+    renamed ||
+    configChanged ||
+    listChanged(list) ||
+    treeChanged(tree) ||
+    graphChanged(graph);
+
+  return {
+    kind,
+    id,
+    name,
+    created,
+    deleted,
+    renamed,
+    list,
+    tree,
+    graph,
+    configChanged,
+    hasChanges,
+  };
+}
+
+function instanceLabel(name: string): string {
+  return name ? `「${name}」` : '';
 }
 
 export function diffScene(previous: Scene, next: Scene): SceneDiff {
-  const array = diffList(previous.array, next.array);
-  const matrix = diffList(previous.matrix, next.matrix);
-  const stack = diffList(previous.stack, next.stack);
-  const queue = diffList(queueSlotItems(previous), queueSlotItems(next));
+  const instances = new Map<string, InstanceDiff>();
+  for (const kind of INSTANCE_KINDS) {
+    const ids = new Set<string>([...idsOf(previous, kind), ...idsOf(next, kind)]);
+    for (const id of ids) {
+      instances.set(id, diffInstance(kind, id, previous, next));
+    }
+  }
+
   const calls = diffCalls(previous.callStack, next.callStack);
-  const tree = diffTree(previous.tree, next.tree);
-  const graph = diffGraph(
-    previous.graphNodes,
-    next.graphNodes,
-    previous.graphEdges,
-    next.graphEdges,
-  );
-  const arrayCapacityChanged = previous.arrayCapacity !== next.arrayCapacity;
-  const matrixConfigChanged =
-    previous.matrixRows !== next.matrixRows || previous.matrixCols !== next.matrixCols;
-  const queueConfigChanged =
-    previous.queueKind !== next.queueKind || previous.queueCapacity !== next.queueCapacity;
 
   const summary: string[] = [];
   let hasChanges = false;
 
-  if (collectValueSummary('数组', array, summary)) hasChanges = true;
-  if (arrayCapacityChanged) {
-    summary.push(`数组容量调整为 ${next.arrayCapacity}`);
+  for (const diff of instances.values()) {
+    if (!diff.hasChanges) continue;
     hasChanges = true;
-  }
-  if (matrixConfigChanged) {
-    summary.push(`二维数组变为 ${next.matrixRows} 行 × ${next.matrixCols} 列`);
-    hasChanges = true;
-  }
-  if (matrix.added.length > 0) {
-    summary.push(`二维数组新增 ${matrix.added.length} 格`);
-    hasChanges = true;
-  }
-  if (matrix.removed.length > 0) {
-    summary.push(`二维数组移除 ${matrix.removed.length} 格`);
-    hasChanges = true;
-  }
-  if (matrix.changed.length > 0) {
-    summary.push(`二维数组修改 ${matrix.changed.length} 个单元格`);
-    hasChanges = true;
-  }
-  if (collectValueSummary('栈', stack, summary)) hasChanges = true;
-  if (collectValueSummary('队列', queue, summary)) hasChanges = true;
-  if (queueConfigChanged) {
-    summary.push(`队列切换为${QUEUE_KIND_LABELS[next.queueKind]}`);
-    hasChanges = true;
-  }
-  if (tree.added.length > 0) {
-    summary.push(`树新增 ${tree.added.length} 个节点`);
-    hasChanges = true;
-  }
-  if (tree.removed.length > 0) {
-    summary.push(`树移除 ${tree.removed.length} 个节点`);
-    hasChanges = true;
-  }
-  if (tree.changed.length > 0) {
-    summary.push(`树修改 ${tree.changed.length} 个节点`);
-    hasChanges = true;
-  }
-  if (graph.nodesAdded.length > 0) {
-    summary.push(`图新增 ${graph.nodesAdded.length} 个顶点`);
-    hasChanges = true;
-  }
-  if (graph.nodesRemoved.length > 0) {
-    summary.push(`图移除 ${graph.nodesRemoved.length} 个顶点`);
-    hasChanges = true;
-  }
-  if (graph.edgesAdded.length > 0) {
-    summary.push(`图新增 ${graph.edgesAdded.length} 条边`);
-    hasChanges = true;
-  }
-  if (graph.edgesRemoved.length > 0) {
-    summary.push(`图移除 ${graph.edgesRemoved.length} 条边`);
-    hasChanges = true;
+    const label = instanceLabel(diff.name);
+    if (diff.created) {
+      summary.push(`新建实例${label}`);
+      continue;
+    }
+    if (diff.deleted) {
+      summary.push(`删除实例${label}`);
+      continue;
+    }
+    if (diff.renamed) summary.push(`实例${label}已重命名`);
+    if (diff.configChanged) summary.push(`${label}配置发生变化`);
+    if (diff.kind === 'tree') {
+      if (diff.tree.added.length > 0) {
+        summary.push(`${label}树新增 ${diff.tree.added.length} 个节点`);
+      }
+      if (diff.tree.removed.length > 0) {
+        summary.push(`${label}树移除 ${diff.tree.removed.length} 个节点`);
+      }
+      if (diff.tree.changed.length > 0) {
+        summary.push(`${label}树修改 ${diff.tree.changed.length} 个节点`);
+      }
+      continue;
+    }
+    if (diff.kind === 'graph') {
+      if (diff.graph.nodesAdded.length > 0) {
+        summary.push(`${label}图新增 ${diff.graph.nodesAdded.length} 个顶点`);
+      }
+      if (diff.graph.nodesRemoved.length > 0) {
+        summary.push(`${label}图移除 ${diff.graph.nodesRemoved.length} 个顶点`);
+      }
+      if (diff.graph.edgesAdded.length > 0) {
+        summary.push(`${label}图新增 ${diff.graph.edgesAdded.length} 条边`);
+      }
+      if (diff.graph.edgesRemoved.length > 0) {
+        summary.push(`${label}图移除 ${diff.graph.edgesRemoved.length} 条边`);
+      }
+      continue;
+    }
+    if (diff.list.added.length > 0) summary.push(`${label}新增 ${diff.list.added.length} 个元素`);
+    if (diff.list.removed.length > 0) summary.push(`${label}移除 ${diff.list.removed.length} 个元素`);
+    if (diff.list.moved.length > 0) summary.push(`${label}移动 ${diff.list.moved.length} 个元素`);
+    if (diff.list.changed.length > 0) summary.push(`${label}修改 ${diff.list.changed.length} 个元素`);
   }
 
   const nextCalls = new Map(next.callStack.map((frame) => [frame.id, frame]));
@@ -280,31 +447,36 @@ export function diffScene(previous: Scene, next: Scene): SceneDiff {
     summary.push('本步骤未改变数据结构');
   }
 
-  return {
-    array,
-    matrix,
-    stack,
-    queue,
-    calls,
-    tree,
-    graph,
-    arrayCapacityChanged,
-    matrixConfigChanged,
-    queueConfigChanged,
-    hasChanges,
-    summary,
-  };
+  return { instances, calls, hasChanges, summary };
+}
+
+/** 某个实例在本步的差异。 */
+export function instanceDiffOf(diff: SceneDiff, id: string): InstanceDiff | undefined {
+  return diff.instances.get(id);
 }
 
 /** 供界面提示使用：提炼本步最关键的变化。 */
 export function highlightSummary(scene: Scene): string | null {
   if (!scene.highlight || scene.highlight.ids.length === 0) return null;
   const values = new Map<string, string>();
-  for (const item of [...scene.array, ...scene.stack, ...scene.queue]) {
-    values.set(item.id, item.value);
+  for (const instance of scene.arrays) {
+    for (const item of instance.items) values.set(item.id, item.value);
   }
-  for (const node of scene.tree) values.set(node.id, node.value);
-  for (const node of scene.graphNodes) values.set(node.id, node.value);
+  for (const instance of scene.stacks) {
+    for (const item of instance.items) values.set(item.id, item.value);
+  }
+  for (const instance of scene.queues) {
+    for (const item of instance.items) values.set(item.id, item.value);
+  }
+  for (const instance of scene.matrices) {
+    for (const cell of instance.cells) values.set(cell.id, cell.value);
+  }
+  for (const instance of scene.trees) {
+    for (const node of instance.nodes) values.set(node.id, node.value);
+  }
+  for (const instance of scene.graphs) {
+    for (const node of instance.nodes) values.set(node.id, node.value);
+  }
   for (const frame of scene.callStack) {
     values.set(frame.id, formatCall(frame));
   }

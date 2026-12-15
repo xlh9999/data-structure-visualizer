@@ -4,26 +4,52 @@ import { formatCall, QUEUE_KIND_LABELS, STRUCTURE_LABELS } from '../engine/forma
 import type { StructureId } from '../engine/format';
 import { describeGraphEdge, graphNodeOptions, MAX_GRAPH_NODES } from '../engine/graph';
 import { isRecursionActive } from '../engine/recursion';
+import {
+  DEFAULT_INSTANCE_IDS,
+  INSTANCE_KIND_LABELS,
+  INSTANCE_KINDS,
+  instancesOf,
+  MAX_INSTANCE_NAME_LENGTH,
+  MAX_INSTANCES_PER_KIND,
+} from '../engine/scene';
 import { defaultNodeName, depthOf, findFirstEmptySlot, treeMap, treeOptions } from '../engine/tree';
-import type { Operation, QueueKind, Scene } from '../engine/types';
+import type {
+  ArrayInstance,
+  GraphInstance,
+  InstanceKind,
+  MatrixInstance,
+  Operation,
+  QueueInstance,
+  QueueKind,
+  Scene,
+  StackInstance,
+  TreeInstance,
+} from '../engine/types';
 import { useAppStore, useCurrentScene } from '../store/useAppStore';
 import { RecursionForm } from './RecursionForm';
-
-interface FormProps {
-  readonly scene: Scene;
-}
 
 interface Option {
   readonly id: string;
   readonly label: string;
 }
 
+interface NamedInstance {
+  readonly id: string;
+  readonly name: string;
+}
+
 const QUEUE_KINDS: readonly QueueKind[] = ['simple', 'deque', 'circular'];
+
+type Selection = Record<InstanceKind, string>;
 
 function readNumber(raw: string): number {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return Number.NaN;
   return Number(trimmed);
+}
+
+function readInt(raw: string): number {
+  return Number(raw.trim());
 }
 
 function parseArgs(raw: string): string[] {
@@ -39,42 +65,157 @@ function pickId(options: readonly Option[], current: string): string {
   return options[0]?.id ?? '';
 }
 
+/** 选中的实例可能已经被删除，这时回退到第一个实例。 */
+function pickInstance(list: readonly NamedInstance[], current: string): string {
+  if (list.some((item) => item.id === current)) return current;
+  return list[0]?.id ?? '';
+}
+
+/** 实例 id 全局唯一，可以反查它属于哪种结构。 */
+function kindOfInstance(scene: Scene, id: string): InstanceKind | null {
+  for (const kind of INSTANCE_KINDS) {
+    if (instancesOf(scene, kind).some((item) => item.id === id)) return kind;
+  }
+  return null;
+}
+
 function useExecute(): (op: Operation) => boolean {
   return useAppStore((state) => state.execute);
 }
 
-function ArrayForm({ scene }: FormProps) {
+/* ------------------------------ 实例管理 ------------------------------ */
+
+function InstanceBar({
+  kind,
+  list,
+  selectedId,
+  onSelect,
+}: {
+  readonly kind: InstanceKind;
+  readonly list: readonly NamedInstance[];
+  readonly selectedId: string;
+  readonly onSelect: (id: string) => void;
+}) {
+  const execute = useExecute();
+  const [nameDraft, setNameDraft] = useState('');
+  const current = list.find((item) => item.id === selectedId);
+  const full = list.length >= MAX_INSTANCES_PER_KIND;
+
+  const handleAdd = () => {
+    execute({ type: 'instance:add', kind });
+  };
+
+  const handleRename = (event: FormEvent) => {
+    event.preventDefault();
+    if (!current) return;
+    if (execute({ type: 'instance:rename', kind, id: current.id, name: nameDraft })) {
+      setNameDraft('');
+    }
+  };
+
+  const handleRemove = () => {
+    if (!current) return;
+    execute({ type: 'instance:remove', kind, id: current.id });
+  };
+
+  return (
+    <div className="instance-bar">
+      <div className="section-head">
+        <span className="section-label">{INSTANCE_KIND_LABELS[kind]}实例</span>
+        <span className="section-hint">
+          共 {list.length} 个 · 最多 {MAX_INSTANCES_PER_KIND} 个
+        </span>
+      </div>
+      <div className="instance-chips" role="tablist" aria-label="选择要操作的实例">
+        {list.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={item.id === selectedId}
+            className={`instance-chip${item.id === selectedId ? ' is-active' : ''}`}
+            onClick={() => onSelect(item.id)}
+            title={`对「${item.name}」执行下面的操作`}
+          >
+            {item.name}
+          </button>
+        ))}
+        <button
+          type="button"
+          className="instance-chip is-add"
+          onClick={handleAdd}
+          disabled={full}
+          title={full ? `每种结构最多 ${MAX_INSTANCES_PER_KIND} 个实例` : '新建一个空实例'}
+        >
+          ＋ 新建
+        </button>
+      </div>
+      {current ? (
+        <form className="instance-rename" onSubmit={handleRename}>
+          <input
+            className="input"
+            value={nameDraft}
+            onChange={(event) => setNameDraft(event.target.value)}
+            placeholder={`重命名「${current.name}」`}
+            maxLength={MAX_INSTANCE_NAME_LENGTH}
+            aria-label="新的实例名"
+          />
+          <button type="submit" className="btn btn-secondary btn-small" disabled={!nameDraft.trim()}>
+            重命名
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger-soft btn-small"
+            onClick={handleRemove}
+            disabled={list.length <= 1}
+            title={list.length <= 1 ? '至少保留一个实例' : `删除「${current.name}」`}
+          >
+            删除
+          </button>
+        </form>
+      ) : null}
+      <p className="hint">
+        下面的操作都作用在选中的「{current?.name ?? '—'}」上；新建的实例是空的，可以分别往里放数据。
+      </p>
+    </div>
+  );
+}
+
+/* ------------------------------ 数组 ------------------------------ */
+
+function ArrayForm({ instance }: { readonly instance: ArrayInstance }) {
   const execute = useExecute();
   const [list, setList] = useState('3, 1, 4, 1, 5');
-  const [capacity, setCapacity] = useState(String(scene.arrayCapacity));
+  const [capacity, setCapacity] = useState(String(instance.capacity));
   const [appendValue, setAppendValue] = useState('7');
   const [index, setIndex] = useState('0');
   const [value, setValue] = useState('9');
   const [swapA, setSwapA] = useState('0');
   const [swapB, setSwapB] = useState('1');
-  const [newCapacity, setNewCapacity] = useState(String(scene.arrayCapacity + 2));
+  const [newCapacity, setNewCapacity] = useState(String(instance.capacity + 2));
+  const target = instance.id;
 
   useEffect(() => {
-    setCapacity(String(scene.arrayCapacity));
-    setNewCapacity(String(scene.arrayCapacity + 2));
-  }, [scene.arrayCapacity]);
+    setCapacity(String(instance.capacity));
+    setNewCapacity(String(instance.capacity + 2));
+  }, [instance.capacity, instance.id]);
 
   const handleSet = (event: FormEvent) => {
     event.preventDefault();
-    execute({ type: 'array:set', values: list, capacity: readNumber(capacity) });
+    execute({ type: 'array:set', target, values: list, capacity: readNumber(capacity) });
   };
 
   const handleAppend = (event: FormEvent) => {
     event.preventDefault();
-    execute({ type: 'array:append', value: appendValue });
+    execute({ type: 'array:append', target, value: appendValue });
   };
 
   const handleCapacity = (event: FormEvent) => {
     event.preventDefault();
-    execute({ type: 'array:capacity', capacity: readNumber(newCapacity) });
+    execute({ type: 'array:capacity', target, capacity: readNumber(newCapacity) });
   };
 
-  const full = scene.array.length >= scene.arrayCapacity;
+  const full = instance.items.length >= instance.capacity;
 
   return (
     <div className="form-stack">
@@ -133,7 +274,7 @@ function ArrayForm({ scene }: FormProps) {
           </button>
         </div>
         <p className="hint">
-          不需要索引：只要数组还没装满（当前 {scene.array.length} / {scene.arrayCapacity}
+          不需要索引：只要数组还没装满（当前 {instance.items.length} / {instance.capacity}
           ），新元素就接在末尾；装满后需要先删除元素或扩大容量。
         </p>
       </form>
@@ -171,21 +312,25 @@ function ArrayForm({ scene }: FormProps) {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => execute({ type: 'array:insert', index: readNumber(index), value })}
+            onClick={() =>
+              execute({ type: 'array:insert', target, index: readNumber(index), value })
+            }
           >
             插入
           </button>
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => execute({ type: 'array:update', index: readNumber(index), value })}
+            onClick={() =>
+              execute({ type: 'array:update', target, index: readNumber(index), value })
+            }
           >
             修改
           </button>
           <button
             type="button"
             className="btn btn-danger-soft"
-            onClick={() => execute({ type: 'array:delete', index: readNumber(index) })}
+            onClick={() => execute({ type: 'array:delete', target, index: readNumber(index) })}
           >
             删除
           </button>
@@ -230,7 +375,7 @@ function ArrayForm({ scene }: FormProps) {
           type="button"
           className="btn btn-secondary btn-block"
           onClick={() =>
-            execute({ type: 'array:swap', i: readNumber(swapA), j: readNumber(swapB) })
+            execute({ type: 'array:swap', target, i: readNumber(swapA), j: readNumber(swapB) })
           }
         >
           交换元素
@@ -263,31 +408,31 @@ function ArrayForm({ scene }: FormProps) {
   );
 }
 
-function readInt(raw: string): number {
-  return Number(raw.trim());
-}
+/* ------------------------------ 二维数组 ------------------------------ */
 
-function MatrixForm({ scene }: FormProps) {
+function MatrixForm({ instance }: { readonly instance: MatrixInstance }) {
   const execute = useExecute();
-  const [rows, setRows] = useState(String(scene.matrixRows || 3));
-  const [cols, setCols] = useState(String(scene.matrixCols || 4));
+  const [rows, setRows] = useState(String(instance.rows || 3));
+  const [cols, setCols] = useState(String(instance.cols || 4));
   const [values, setValues] = useState('1 2 3 4 / 5 6 7 8 / 9 10 11 12');
   const [row, setRow] = useState('0');
   const [col, setCol] = useState('0');
   const [cellValue, setCellValue] = useState('0');
   const [lineIndex, setLineIndex] = useState('0');
   const [columnIndex, setColumnIndex] = useState('0');
+  const target = instance.id;
 
   useEffect(() => {
-    if (scene.matrixRows === 0) return;
-    setRows(String(scene.matrixRows));
-    setCols(String(scene.matrixCols));
-  }, [scene.matrixRows, scene.matrixCols]);
+    if (instance.rows === 0) return;
+    setRows(String(instance.rows));
+    setCols(String(instance.cols));
+  }, [instance.rows, instance.cols, instance.id]);
 
   const handleSet = (event: FormEvent) => {
     event.preventDefault();
     execute({
       type: 'matrix:set',
+      target,
       rows: readInt(rows),
       cols: readInt(cols),
       values,
@@ -298,13 +443,14 @@ function MatrixForm({ scene }: FormProps) {
     event.preventDefault();
     execute({
       type: 'matrix:update',
+      target,
       row: readInt(row),
       col: readInt(col),
       value: cellValue,
     });
   };
 
-  const empty = scene.matrixRows === 0;
+  const empty = instance.rows === 0;
 
   return (
     <div className="form-stack">
@@ -415,7 +561,7 @@ function MatrixForm({ scene }: FormProps) {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => execute({ type: 'matrix:insertRow', row: readInt(lineIndex) })}
+            onClick={() => execute({ type: 'matrix:insertRow', target, row: readInt(lineIndex) })}
             disabled={empty}
           >
             在它前面插入一行
@@ -423,7 +569,7 @@ function MatrixForm({ scene }: FormProps) {
           <button
             type="button"
             className="btn btn-danger-soft"
-            onClick={() => execute({ type: 'matrix:deleteRow', row: readInt(lineIndex) })}
+            onClick={() => execute({ type: 'matrix:deleteRow', target, row: readInt(lineIndex) })}
             disabled={empty}
           >
             删除这一行
@@ -451,7 +597,7 @@ function MatrixForm({ scene }: FormProps) {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => execute({ type: 'matrix:insertCol', col: readInt(columnIndex) })}
+            onClick={() => execute({ type: 'matrix:insertCol', target, col: readInt(columnIndex) })}
             disabled={empty}
           >
             在它前面插入一列
@@ -459,7 +605,7 @@ function MatrixForm({ scene }: FormProps) {
           <button
             type="button"
             className="btn btn-danger-soft"
-            onClick={() => execute({ type: 'matrix:deleteCol', col: readInt(columnIndex) })}
+            onClick={() => execute({ type: 'matrix:deleteCol', target, col: readInt(columnIndex) })}
             disabled={empty}
           >
             删除这一列
@@ -471,16 +617,19 @@ function MatrixForm({ scene }: FormProps) {
   );
 }
 
-function StackForm({ scene }: FormProps) {
+/* ------------------------------ 栈 ------------------------------ */
+
+function StackForm({ instance }: { readonly instance: StackInstance }) {
   const execute = useExecute();
   const [value, setValue] = useState('A');
+  const target = instance.id;
 
   const handlePush = (event: FormEvent) => {
     event.preventDefault();
-    execute({ type: 'stack:push', value });
+    execute({ type: 'stack:push', target, value });
   };
 
-  const top = scene.stack[scene.stack.length - 1];
+  const top = instance.items[instance.items.length - 1];
 
   return (
     <div className="form-stack">
@@ -515,14 +664,14 @@ function StackForm({ scene }: FormProps) {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => execute({ type: 'stack:pop' })}
+            onClick={() => execute({ type: 'stack:pop', target })}
           >
             pop 弹出
           </button>
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => execute({ type: 'stack:peek' })}
+            onClick={() => execute({ type: 'stack:peek', target })}
           >
             peek 栈顶
           </button>
@@ -533,39 +682,42 @@ function StackForm({ scene }: FormProps) {
   );
 }
 
-function QueueForm({ scene }: FormProps) {
+/* ------------------------------ 队列 ------------------------------ */
+
+function QueueForm({ instance }: { readonly instance: QueueInstance }) {
   const execute = useExecute();
-  const [kind, setKind] = useState<QueueKind>(scene.queueKind);
-  const [capacity, setCapacity] = useState(String(scene.queueCapacity));
+  const [kind, setKind] = useState<QueueKind>(instance.kind);
+  const [capacity, setCapacity] = useState(String(instance.capacity));
   const [value, setValue] = useState('任务一');
+  const target = instance.id;
 
   useEffect(() => {
-    setKind(scene.queueKind);
-    setCapacity(String(scene.queueCapacity));
-  }, [scene.queueKind, scene.queueCapacity]);
+    setKind(instance.kind);
+    setCapacity(String(instance.capacity));
+  }, [instance.kind, instance.capacity, instance.id]);
 
   const handleConfigure = (event: FormEvent) => {
     event.preventDefault();
     const op: Operation =
       kind === 'circular'
-        ? { type: 'queue:configure', kind, capacity: readNumber(capacity) }
-        : { type: 'queue:configure', kind };
+        ? { type: 'queue:configure', target, kind, capacity: readNumber(capacity) }
+        : { type: 'queue:configure', target, kind };
     execute(op);
   };
 
   const handleEnqueue = (event: FormEvent) => {
     event.preventDefault();
-    execute({ type: 'queue:enqueue', value });
+    execute({ type: 'queue:enqueue', target, value });
   };
 
-  const deque = scene.queueKind === 'deque';
+  const deque = instance.kind === 'deque';
 
   return (
     <div className="form-stack">
       <form className="op-section" onSubmit={handleConfigure}>
         <div className="section-head">
           <span className="section-label">队列类型</span>
-          <span className="section-hint">当前：{QUEUE_KIND_LABELS[scene.queueKind]}</span>
+          <span className="section-hint">当前：{QUEUE_KIND_LABELS[instance.kind]}</span>
         </div>
         <label className="field">
           <span className="field-label">选择类型</span>
@@ -601,7 +753,7 @@ function QueueForm({ scene }: FormProps) {
           切换队列类型
         </button>
         <p className="hint">
-          单向队列只能队尾入队、队首出队；双向队列两端都能操作；循环队列用固定槽位，首尾相接。
+          单向队列只能队尾入队、队首出队；双向队列两端都能操作；循环队列用固定槽位，首尾相接。每个实例可以有自己的类型。
         </p>
       </form>
 
@@ -627,7 +779,7 @@ function QueueForm({ scene }: FormProps) {
           <button
             type="button"
             className="btn btn-secondary btn-block"
-            onClick={() => execute({ type: 'queue:pushFront', value })}
+            onClick={() => execute({ type: 'queue:pushFront', target, value })}
           >
             pushFront 队首入队
           </button>
@@ -643,7 +795,7 @@ function QueueForm({ scene }: FormProps) {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => execute({ type: 'queue:dequeue' })}
+            onClick={() => execute({ type: 'queue:dequeue', target })}
           >
             dequeue 出队
           </button>
@@ -651,7 +803,7 @@ function QueueForm({ scene }: FormProps) {
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={() => execute({ type: 'queue:popBack' })}
+              onClick={() => execute({ type: 'queue:popBack', target })}
             >
               popBack 队尾出队
             </button>
@@ -663,24 +815,30 @@ function QueueForm({ scene }: FormProps) {
   );
 }
 
+/* ------------------------------ 树 ------------------------------ */
+
 /** 插入节点留空时，引擎会按位置起的名字（用于输入框占位提示）。 */
-function previewNodeName(scene: Scene, parentId: string, side: 'left' | 'right'): string | null {
-  if (scene.tree.length === 0) return null;
-  const byId = treeMap(scene.tree);
-  let parentId2 = parentId;
+function previewNodeName(
+  nodes: TreeInstance['nodes'],
+  parentId: string,
+  side: 'left' | 'right',
+): string | null {
+  if (nodes.length === 0) return null;
+  const byId = treeMap(nodes);
+  let resolvedParent = parentId;
   let resolvedSide = side;
-  if (!parentId2) {
-    const slot = findFirstEmptySlot(scene.tree);
+  if (!resolvedParent) {
+    const slot = findFirstEmptySlot(nodes);
     if (!slot) return null;
-    parentId2 = slot.parentId;
+    resolvedParent = slot.parentId;
     resolvedSide = slot.side;
   }
-  const parent = byId.get(parentId2);
+  const parent = byId.get(resolvedParent);
   if (!parent) return null;
-  return defaultNodeName(resolvedSide, depthOf(scene.tree, parent.id) + 1);
+  return defaultNodeName(resolvedSide, depthOf(nodes, parent.id) + 1);
 }
 
-function TreeForm({ scene }: FormProps) {
+function TreeForm({ instance }: { readonly instance: TreeInstance }) {
   const execute = useExecute();
   const [levelOrder, setLevelOrder] = useState('');
   const [insertValue, setInsertValue] = useState('');
@@ -688,20 +846,21 @@ function TreeForm({ scene }: FormProps) {
   const [side, setSide] = useState<'left' | 'right'>('left');
   const [targetId, setTargetId] = useState('');
   const [updateValue, setUpdateValue] = useState('');
+  const target = instance.id;
 
-  const nodes = treeOptions(scene.tree);
-  const target = pickId(nodes, targetId);
-  const autoName = previewNodeName(scene, parentId, side);
+  const nodes = treeOptions(instance.nodes);
+  const selected = pickId(nodes, targetId);
+  const autoName = previewNodeName(instance.nodes, parentId, side);
 
   const handleSet = (event: FormEvent) => {
     event.preventDefault();
-    execute({ type: 'tree:set', values: levelOrder });
+    execute({ type: 'tree:set', target, values: levelOrder });
   };
 
   const handleInsert = (event: FormEvent) => {
     event.preventDefault();
-    if (parentId) execute({ type: 'tree:insert', value: insertValue, parentId, side });
-    else execute({ type: 'tree:insert', value: insertValue });
+    if (parentId) execute({ type: 'tree:insert', target, value: insertValue, parentId, side });
+    else execute({ type: 'tree:insert', target, value: insertValue });
   };
 
   return (
@@ -791,7 +950,7 @@ function TreeForm({ scene }: FormProps) {
           <span className="field-label">选择节点</span>
           <select
             className="input select"
-            value={target}
+            value={selected}
             onChange={(event) => setTargetId(event.target.value)}
             aria-label="要操作的节点"
             disabled={nodes.length === 0}
@@ -816,8 +975,10 @@ function TreeForm({ scene }: FormProps) {
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => execute({ type: 'tree:update', nodeId: target, value: updateValue })}
-            disabled={!target}
+            onClick={() =>
+              execute({ type: 'tree:update', target, nodeId: selected, value: updateValue })
+            }
+            disabled={!selected}
           >
             修改
           </button>
@@ -825,8 +986,8 @@ function TreeForm({ scene }: FormProps) {
         <button
           type="button"
           className="btn btn-danger-soft btn-block"
-          onClick={() => execute({ type: 'tree:delete', nodeId: target })}
-          disabled={!target}
+          onClick={() => execute({ type: 'tree:delete', target, nodeId: selected })}
+          disabled={!selected}
         >
           删除节点
         </button>
@@ -835,7 +996,9 @@ function TreeForm({ scene }: FormProps) {
   );
 }
 
-function GraphForm({ scene }: FormProps) {
+/* ------------------------------ 图 ------------------------------ */
+
+function GraphForm({ instance }: { readonly instance: GraphInstance }) {
   const execute = useExecute();
   const directed = useAppStore((state) => state.directed);
   const setDirected = useAppStore((state) => state.setDirected);
@@ -844,11 +1007,12 @@ function GraphForm({ scene }: FormProps) {
   const [fromId, setFromId] = useState('');
   const [toId, setToId] = useState('');
   const [edgeId, setEdgeId] = useState('');
+  const target = instance.id;
 
-  const nodes = graphNodeOptions(scene.graphNodes);
-  const edges: Option[] = scene.graphEdges.map((edge, index) => ({
+  const nodes = graphNodeOptions(instance.nodes);
+  const edges: Option[] = instance.edges.map((edge, index) => ({
     id: edge.id,
-    label: `${index + 1}. ${describeGraphEdge(scene.graphNodes, edge)}`,
+    label: `${index + 1}. ${describeGraphEdge(instance.nodes, edge)}`,
   }));
   const remove = pickId(nodes, removeId);
   const from = pickId(nodes, fromId);
@@ -857,7 +1021,7 @@ function GraphForm({ scene }: FormProps) {
 
   const handleAddNodes = (event: FormEvent) => {
     event.preventDefault();
-    execute({ type: 'graph:addNodes', values: nodeValues });
+    execute({ type: 'graph:addNodes', target, values: nodeValues });
   };
 
   return (
@@ -936,7 +1100,7 @@ function GraphForm({ scene }: FormProps) {
         <button
           type="button"
           className="btn btn-primary btn-block"
-          onClick={() => execute({ type: 'graph:addEdge', from, to, directed })}
+          onClick={() => execute({ type: 'graph:addEdge', target, from, to, directed })}
           disabled={!from || !to}
         >
           添加边
@@ -968,7 +1132,7 @@ function GraphForm({ scene }: FormProps) {
         <button
           type="button"
           className="btn btn-danger-soft btn-block"
-          onClick={() => execute({ type: 'graph:removeNode', nodeId: remove })}
+          onClick={() => execute({ type: 'graph:removeNode', target, nodeId: remove })}
           disabled={!remove}
         >
           删除顶点
@@ -993,7 +1157,7 @@ function GraphForm({ scene }: FormProps) {
         <button
           type="button"
           className="btn btn-danger-soft btn-block"
-          onClick={() => execute({ type: 'graph:removeEdge', edgeId: edge })}
+          onClick={() => execute({ type: 'graph:removeEdge', target, edgeId: edge })}
           disabled={!edge}
         >
           删除边
@@ -1003,8 +1167,10 @@ function GraphForm({ scene }: FormProps) {
   );
 }
 
+/* ------------------------------ 调用栈 / 注释 ------------------------------ */
+
 /** 手动压栈 / 弹栈：不写递归函数，也能单独观察调用栈。 */
-function ManualCallForm({ scene }: FormProps) {
+function ManualCallForm({ scene }: { readonly scene: Scene }) {
   const execute = useExecute();
   const [callFn, setCallFn] = useState('factorial');
   const [callArgs, setCallArgs] = useState('3');
@@ -1115,38 +1281,53 @@ function NoteForm() {
   );
 }
 
-function contextText(structure: StructureId, scene: Scene): string {
+/* ------------------------------ 面板 ------------------------------ */
+
+function contextText(
+  structure: StructureId,
+  scene: Scene,
+  instance: NamedInstance | undefined,
+): string {
+  const name = instance?.name ?? '';
   switch (structure) {
     case 'array': {
-      if (scene.array.length === 0) return '数组为空：先设置一组元素，之后可以直接在末尾追加。';
-      const values = scene.array.slice(0, 7).map((item) => item.value);
-      const suffix = scene.array.length > 7 ? '…' : '';
-      return `当前数组：${values.join('、')}${suffix} · 长度 ${scene.array.length} / 容量 ${scene.arrayCapacity}`;
+      const item = scene.arrays.find((entry) => entry.id === instance?.id);
+      if (!item || item.items.length === 0) {
+        return `${name} 为空：先设置一组元素，之后可以直接在末尾追加。`;
+      }
+      const values = item.items.slice(0, 7).map((entry) => entry.value);
+      const suffix = item.items.length > 7 ? '…' : '';
+      return `${name}：${values.join('、')}${suffix} · 长度 ${item.items.length} / 容量 ${item.capacity}`;
     }
     case 'matrix': {
-      if (scene.matrixRows === 0) {
-        return '二维数组为空：先填行数、列数和初始值，再点「设置二维数组」。';
+      const item = scene.matrices.find((entry) => entry.id === instance?.id);
+      if (!item || item.rows === 0) {
+        return `${name} 为空：先填行数、列数和初始值，再点「设置二维数组」。`;
       }
-      return `当前 ${scene.matrixRows} 行 × ${scene.matrixCols} 列 · 共 ${scene.matrix.length} 格 · 按行存储`;
+      return `${name}：${item.rows} 行 × ${item.cols} 列 · 共 ${item.cells.length} 格 · 按行存储`;
     }
     case 'stack': {
-      const top = scene.stack[scene.stack.length - 1];
-      if (!top) return '栈为空。push 会从上方压入新元素。';
-      return `栈顶「${top.value}」 · 深度 ${scene.stack.length}`;
+      const item = scene.stacks.find((entry) => entry.id === instance?.id);
+      const top = item?.items[item.items.length - 1];
+      if (!item || !top) return `${name} 为空。push 会从上方压入新元素。`;
+      return `${name}：栈顶「${top.value}」 · 深度 ${item.items.length}`;
     }
     case 'queue': {
-      const front = scene.queue[0];
-      const label = QUEUE_KIND_LABELS[scene.queueKind];
-      if (!front) return `${label}为空。enqueue 会从队尾加入元素。`;
-      return `${label} · 队首「${front.value}」 · 长度 ${scene.queue.length}`;
+      const item = scene.queues.find((entry) => entry.id === instance?.id);
+      const label = item ? QUEUE_KIND_LABELS[item.kind] : '';
+      const front = item?.items[0];
+      if (!item || !front) return `${name}（${label}）为空。enqueue 会从队尾加入元素。`;
+      return `${name}：${label} · 队首「${front.value}」 · 长度 ${item.items.length}`;
     }
     case 'tree': {
-      if (scene.tree.length === 0) return '树为空：按层序输入节点值，null 表示空位。';
-      return `共 ${scene.tree.length} 个节点`;
+      const item = scene.trees.find((entry) => entry.id === instance?.id);
+      if (!item || item.nodes.length === 0) return `${name} 为空：按层序输入节点值，null 表示空位。`;
+      return `${name}：共 ${item.nodes.length} 个节点`;
     }
     case 'graph': {
-      if (scene.graphNodes.length === 0) return '图为空：先添加顶点，再连接边。';
-      return `${scene.graphNodes.length} 个顶点 · ${scene.graphEdges.length} 条边`;
+      const item = scene.graphs.find((entry) => entry.id === instance?.id);
+      if (!item || item.nodes.length === 0) return `${name} 为空：先添加顶点，再连接边。`;
+      return `${name}：${item.nodes.length} 个顶点 · ${item.edges.length} 条边`;
     }
     case 'recursion': {
       const top = scene.callStack[scene.callStack.length - 1];
@@ -1155,8 +1336,8 @@ function contextText(structure: StructureId, scene: Scene): string {
           ? '调用栈为空：点「开始递归」，第 1 次调用会压在这里。'
           : '先定义递归函数：填一个函数名，按顺序添加代码块和递归调用。';
       }
-      const name = top.ordinal === undefined ? formatCall(top) : `第 ${top.ordinal} 次调用`;
-      return `正在执行：${name} · 深度 ${scene.callStack.length}`;
+      const label = top.ordinal === undefined ? formatCall(top) : `第 ${top.ordinal} 次调用`;
+      return `正在执行：${label} · 深度 ${scene.callStack.length}`;
     }
   }
 }
@@ -1165,7 +1346,36 @@ export function OperationPanel() {
   const scene = useCurrentScene();
   const structure = useAppStore((state) => state.structure);
   const total = useAppStore((state) => state.history.frames.length);
-  const context = contextText(structure, scene);
+  const [selection, setSelection] = useState<Selection>(DEFAULT_INSTANCE_IDS);
+
+  // 执行 / 回放某一步后，操作面板跟着切到那一步操作的实例
+  useEffect(() => {
+    const target = scene.operation?.target;
+    if (!target) return;
+    const kind = kindOfInstance(scene, target);
+    if (!kind) return;
+    setSelection((previous) =>
+      previous[kind] === target ? previous : { ...previous, [kind]: target },
+    );
+  }, [scene]);
+
+  const kind: InstanceKind | null = structure === 'recursion' ? null : structure;
+  const list = kind ? instancesOf(scene, kind) : [];
+  const selectedId = kind ? pickInstance(list, selection[kind]) : '';
+  const active = list.find((item) => item.id === selectedId);
+  const context = contextText(structure, scene, active);
+
+  const selectInstance = (id: string) => {
+    if (!kind) return;
+    setSelection((previous) => ({ ...previous, [kind]: id }));
+  };
+
+  const arrayInstance = scene.arrays.find((item) => item.id === selectedId);
+  const matrixInstance = scene.matrices.find((item) => item.id === selectedId);
+  const stackInstance = scene.stacks.find((item) => item.id === selectedId);
+  const queueInstance = scene.queues.find((item) => item.id === selectedId);
+  const treeInstance = scene.trees.find((item) => item.id === selectedId);
+  const graphInstance = scene.graphs.find((item) => item.id === selectedId);
 
   return (
     <aside className="ops-card" aria-label="操作面板">
@@ -1187,12 +1397,33 @@ export function OperationPanel() {
         </span>
       </div>
 
-      {structure === 'array' ? <ArrayForm scene={scene} /> : null}
-      {structure === 'matrix' ? <MatrixForm scene={scene} /> : null}
-      {structure === 'stack' ? <StackForm scene={scene} /> : null}
-      {structure === 'queue' ? <QueueForm scene={scene} /> : null}
-      {structure === 'tree' ? <TreeForm scene={scene} /> : null}
-      {structure === 'graph' ? <GraphForm scene={scene} /> : null}
+      {kind ? (
+        <InstanceBar
+          kind={kind}
+          list={list}
+          selectedId={selectedId}
+          onSelect={selectInstance}
+        />
+      ) : null}
+
+      {structure === 'array' && arrayInstance ? (
+        <ArrayForm key={arrayInstance.id} instance={arrayInstance} />
+      ) : null}
+      {structure === 'matrix' && matrixInstance ? (
+        <MatrixForm key={matrixInstance.id} instance={matrixInstance} />
+      ) : null}
+      {structure === 'stack' && stackInstance ? (
+        <StackForm key={stackInstance.id} instance={stackInstance} />
+      ) : null}
+      {structure === 'queue' && queueInstance ? (
+        <QueueForm key={queueInstance.id} instance={queueInstance} />
+      ) : null}
+      {structure === 'tree' && treeInstance ? (
+        <TreeForm key={treeInstance.id} instance={treeInstance} />
+      ) : null}
+      {structure === 'graph' && graphInstance ? (
+        <GraphForm key={graphInstance.id} instance={graphInstance} />
+      ) : null}
       {structure === 'recursion' ? (
         <>
           <RecursionForm scene={scene} />

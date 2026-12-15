@@ -1,12 +1,17 @@
 import type {
   Area,
   CallFrame,
+  InstanceKind,
+  Operation,
   OperationMeta,
   OperationType,
   QueueKind,
 } from './types';
 
 export const OPERATION_LABELS: Record<OperationType, string> = {
+  'instance:add': '新建实例',
+  'instance:remove': '删除实例',
+  'instance:rename': '重命名实例',
   'array:set': '设置数组',
   'array:capacity': '调整容量',
   'array:append': '末尾追加',
@@ -47,8 +52,8 @@ export const OPERATION_LABELS: Record<OperationType, string> = {
   note: '注释',
 };
 
-export function operationMeta(type: OperationType): OperationMeta {
-  return { type, label: OPERATION_LABELS[type] };
+export function operationMeta(type: OperationType, target: string | null = null): OperationMeta {
+  return { type, label: OPERATION_LABELS[type], target };
 }
 
 export const AREA_LABELS: Record<Area, string> = {
@@ -67,7 +72,7 @@ export const QUEUE_KIND_LABELS: Record<QueueKind, string> = {
   circular: '循环队列',
 };
 
-export type StructureId = 'array' | 'matrix' | 'stack' | 'queue' | 'tree' | 'graph' | 'recursion';
+export type StructureId = InstanceKind | 'recursion';
 
 export const STRUCTURE_LABELS: Record<StructureId, string> = {
   array: '数组',
@@ -79,7 +84,7 @@ export const STRUCTURE_LABELS: Record<StructureId, string> = {
   recursion: '递归调用',
 };
 
-export function areaOfOperation(type: OperationType): Area | null {
+function areaOfType(type: OperationType): Area | null {
   if (type.startsWith('array:')) return 'array';
   if (type.startsWith('matrix:')) return 'matrix';
   if (type.startsWith('stack:')) return 'stack';
@@ -90,15 +95,36 @@ export function areaOfOperation(type: OperationType): Area | null {
   return null;
 }
 
-export function structureOfOperation(type: OperationType): StructureId | null {
-  if (type.startsWith('array:')) return 'array';
-  if (type.startsWith('matrix:')) return 'matrix';
-  if (type.startsWith('stack:')) return 'stack';
-  if (type.startsWith('queue:')) return 'queue';
-  if (type.startsWith('tree:')) return 'tree';
-  if (type.startsWith('graph:')) return 'graph';
-  if (type.startsWith('call:') || type.startsWith('recursion:')) return 'recursion';
-  return null;
+/** 操作属于哪种结构；注释等不改变结构的步骤返回 null。 */
+export function structureOfOperation(op: Operation): StructureId | null {
+  if (op.type === 'instance:add' || op.type === 'instance:remove' || op.type === 'instance:rename') {
+    return op.kind;
+  }
+  const area = areaOfType(op.type);
+  return area === 'call' ? 'recursion' : area;
+}
+
+/**
+ * 只知道操作类型时（例如历史帧里只存了 meta）属于哪种结构。
+ * 实例管理步骤没有记录类型，这里返回 null，表示「保持当前视图」。
+ */
+export function structureOfType(type: OperationType): StructureId | null {
+  if (type.startsWith('instance:')) return null;
+  const area = areaOfType(type);
+  return area === 'call' ? 'recursion' : area;
+}
+
+export function areaOfOperation(op: Operation): Area | null {
+  if (op.type === 'instance:add' || op.type === 'instance:remove' || op.type === 'instance:rename') {
+    return op.kind;
+  }
+  return areaOfType(op.type);
+}
+
+/** 只知道操作类型时属于哪个区域；实例管理步骤返回 null。 */
+export function areaOfOperationType(type: OperationType): Area | null {
+  if (type.startsWith('instance:')) return null;
+  return areaOfType(type);
 }
 
 export function formatCall(frame: Pick<CallFrame, 'fn' | 'args'>): string {

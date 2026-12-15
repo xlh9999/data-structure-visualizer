@@ -1,8 +1,8 @@
 import { useRef } from 'react';
 import { EMPTY_PLAN, planAnimation } from '../engine/animation';
-import type { AnimPlan } from '../engine/animation';
+import type { AnimPhase, AnimPlan } from '../engine/animation';
 import { diffScene } from '../engine/diff';
-import type { SceneDiff } from '../engine/diff';
+import type { InstanceDiff, SceneDiff } from '../engine/diff';
 import type { StructureId } from '../engine/format';
 import type { Scene } from '../engine/types';
 import { usePhasePlayer } from '../hooks/usePhasePlayer';
@@ -26,10 +26,11 @@ interface Transition {
 /** 相对“屏幕上上一帧”计算差异与动画（拖动时间轴跨多步时也能正确动画）。 */
 function useDisplayedTransition(scene: Scene): Transition {
   const previousRef = useRef(scene);
-  const transitionRef = useRef<Transition>({
-    diff: diffScene(scene, scene),
-    plan: planAnimation(scene, scene),
-  });
+  const transitionRef = useRef<Transition | null>(null);
+  if (transitionRef.current === null) {
+    const diff = diffScene(scene, scene);
+    transitionRef.current = { diff, plan: planAnimation(scene, scene, diff) };
+  }
   if (previousRef.current !== scene) {
     const diff = diffScene(previousRef.current, scene);
     transitionRef.current = {
@@ -47,32 +48,67 @@ function planForStructure(plan: AnimPlan, structure: StructureId): AnimPlan {
   return EMPTY_PLAN;
 }
 
+interface InstanceProps {
+  readonly diff: InstanceDiff | undefined;
+  readonly phase: AnimPhase | null;
+  readonly holdMs: number;
+  readonly highlightIds: readonly string[];
+}
+
 export function Stage({ scene }: { readonly scene: Scene }) {
   const structure = useAppStore((state) => state.structure);
   const speed = useAppStore((state) => state.speed);
   const { diff, plan } = useDisplayedTransition(scene);
-  const playback = usePhasePlayer(planForStructure(plan, structure), speed);
-  const panelProps = {
-    scene,
-    diff,
-    phase: playback.phase,
+  const activePlan = planForStructure(plan, structure);
+  const playback = usePhasePlayer(activePlan, speed);
+
+  /** 每个实例只播放属于自己的动画阶段；其他实例直接显示最终状态。 */
+  const propsFor = (instance: { readonly id: string }): InstanceProps => ({
+    diff: diff.instances.get(instance.id),
+    phase: activePlan.instanceId === instance.id ? playback.phase : null,
     holdMs: playback.holdMs,
-  };
+    highlightIds:
+      scene.highlight && scene.highlight.instanceId === instance.id ? scene.highlight.ids : [],
+  });
 
   return (
     <div className="stage">
       <StructureNav />
       <PhaseCaption playback={playback} structure={structure} />
 
-      {structure === 'array' ? <ArrayPanel {...panelProps} /> : null}
-      {structure === 'matrix' ? <MatrixPanel {...panelProps} /> : null}
-      {structure === 'stack' ? <StackPanel {...panelProps} /> : null}
-      {structure === 'queue' ? <QueuePanel {...panelProps} /> : null}
-      {structure === 'tree' ? <TreePanel {...panelProps} /> : null}
-      {structure === 'graph' ? <GraphPanel {...panelProps} /> : null}
+      {structure === 'array'
+        ? scene.arrays.map((instance) => (
+            <ArrayPanel key={instance.id} instance={instance} {...propsFor(instance)} />
+          ))
+        : null}
+      {structure === 'matrix'
+        ? scene.matrices.map((instance) => (
+            <MatrixPanel key={instance.id} instance={instance} {...propsFor(instance)} />
+          ))
+        : null}
+      {structure === 'stack'
+        ? scene.stacks.map((instance) => (
+            <StackPanel key={instance.id} instance={instance} {...propsFor(instance)} />
+          ))
+        : null}
+      {structure === 'queue'
+        ? scene.queues.map((instance) => (
+            <QueuePanel key={instance.id} instance={instance} {...propsFor(instance)} />
+          ))
+        : null}
+      {structure === 'tree'
+        ? scene.trees.map((instance) => (
+            <TreePanel key={instance.id} instance={instance} {...propsFor(instance)} />
+          ))
+        : null}
+      {structure === 'graph'
+        ? scene.graphs.map((instance) => (
+            <GraphPanel key={instance.id} instance={instance} {...propsFor(instance)} />
+          ))
+        : null}
       {structure === 'recursion' ? (
         <>
-          <CallStackPanel {...panelProps} />
+          <CallStackPanel scene={scene} phase={playback.phase} holdMs={playback.holdMs} />
           <ReturnLogPanel scene={scene} />
         </>
       ) : null}

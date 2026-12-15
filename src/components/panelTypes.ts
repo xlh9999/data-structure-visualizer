@@ -1,15 +1,26 @@
 import type { AnimPhase } from '../engine/animation';
-import type { SceneDiff } from '../engine/diff';
+import type { InstanceDiff } from '../engine/diff';
 import type { Scene } from '../engine/types';
 
-/** 所有可视化面板共用的属性。 */
+/** 调用栈面板用的属性（调用栈只有一条，不属于实例）。 */
 export interface PanelProps {
   readonly scene: Scene;
-  readonly diff: SceneDiff;
+  readonly phase: AnimPhase | null;
+  /** 退场元素需要保留的时长（毫秒），覆盖整个阶段序列。 */
+  readonly holdMs: number;
+}
+
+/** 实例面板共用的属性。 */
+export interface InstancePanelProps<T> {
+  readonly instance: T;
+  /** 本实例在前后两帧之间的差异。 */
+  readonly diff: InstanceDiff | undefined;
   /** 当前动画阶段；为 null 时显示最终状态。 */
   readonly phase: AnimPhase | null;
   /** 退场元素需要保留的时长（毫秒），覆盖整个阶段序列。 */
   readonly holdMs: number;
+  /** 本实例上需要高亮的元素 id。 */
+  readonly highlightIds: readonly string[];
 }
 
 export interface ElementPhase {

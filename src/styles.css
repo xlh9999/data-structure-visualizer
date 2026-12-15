@@ -1657,6 +1657,78 @@ p {
   font-size: 9.5px;
 }
 
+/* ---------- Instance switcher ---------- */
+
+.instance-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #eef1f6;
+  border-radius: 11px;
+  background: #fbfcfe;
+}
+
+.instance-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.instance-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid #e3e8f0;
+  border-radius: 999px;
+  background: #fff;
+  color: #475569;
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.instance-chip:hover {
+  border-color: #c7d2fe;
+  color: #4338ca;
+}
+
+.instance-chip.is-active {
+  border-color: #c7d2fe;
+  background: var(--accent-soft);
+  color: #4338ca;
+  box-shadow: 0 1px 3px rgba(79, 70, 229, 0.14);
+}
+
+.instance-chip.is-add {
+  border-style: dashed;
+  color: #64748b;
+}
+
+.instance-chip:disabled {
+  color: #b6bfcd;
+  cursor: not-allowed;
+}
+
+.instance-rename {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.instance-rename .input {
+  height: 28px;
+  font-size: 12px;
+}
+
 /* ---------- Structure nav / phase caption ---------- */
 
 .structure-nav {

@@ -3,7 +3,6 @@ import {
   canRedo,
   canUndo,
   createHistory,
-  executeOperation,
   getCurrentFrame,
   goToFirst,
   goToLast,
@@ -11,13 +10,7 @@ import {
   seek,
   undo,
 } from '../history';
-import type { History, Operation } from '../types';
-
-function mustExecute(history: History, op: Operation): History {
-  const result = executeOperation(history, op);
-  if (!result.ok) throw new Error(result.error);
-  return result.history;
-}
+import { executeOp, mustExecute } from './helpers';
 
 describe('帧历史与指针', () => {
   it('初始只有一帧，指针为 0', () => {
@@ -25,7 +18,7 @@ describe('帧历史与指针', () => {
     expect(history.frames).toHaveLength(1);
     expect(history.pointer).toBe(0);
     expect(history.nextFrameId).toBe(2);
-    expect(getCurrentFrame(history).scene.array).toEqual([]);
+    expect(getCurrentFrame(history).scene.arrays[0]!.items).toEqual([]);
   });
 
   it('每次操作追加一帧，指针移到末尾，帧 id 递增', () => {
@@ -38,7 +31,7 @@ describe('帧历史与指针', () => {
     expect(history.frames.map((frame) => frame.id)).toEqual([1, 2, 3, 4]);
     expect(history.pointer).toBe(3);
     expect(history.nextFrameId).toBe(5);
-    expect(getCurrentFrame(history).scene.stack.map((item) => item.value)).toEqual(['A']);
+    expect(getCurrentFrame(history).scene.stacks[0]!.items.map((item) => item.value)).toEqual(['A']);
   });
 
   it('undo / redo 只移动指针，不改变帧序列', () => {
@@ -51,11 +44,11 @@ describe('帧历史与指针', () => {
     const undone = undo(history);
     expect(undone.pointer).toBe(1);
     expect(undone.frames).toBe(frames);
-    expect(getCurrentFrame(undone).scene.array[0]?.value).toBe('1');
+    expect(getCurrentFrame(undone).scene.arrays[0]!.items[0]?.value).toBe('1');
 
     const redone = redo(undone);
     expect(redone.pointer).toBe(2);
-    expect(getCurrentFrame(redone).scene.array[0]?.value).toBe('2');
+    expect(getCurrentFrame(redone).scene.arrays[0]!.items[0]?.value).toBe('2');
     expect(canRedo(redone)).toBe(false);
     expect(redo(redone)).toBe(redone);
   });
@@ -80,7 +73,7 @@ describe('帧历史与指针', () => {
     expect(history.frames).toHaveLength(5);
 
     const branched = seek(history, 1);
-    const result = executeOperation(branched, { type: 'array:update', index: 0, value: '9' });
+    const result = executeOp(branched, { type: 'array:update', index: 0, value: '9' });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
@@ -92,16 +85,16 @@ describe('帧历史与指针', () => {
 
     const current = getCurrentFrame(result.history);
     // 基于“设置数组”这一帧（尚未执行两次删除）继续操作
-    expect(current.scene.array.map((item) => item.value)).toEqual(['9', '2', '3']);
-    expect(current.scene.stack).toEqual([]);
+    expect(current.scene.arrays[0]!.items.map((item) => item.value)).toEqual(['9', '2', '3']);
+    expect(current.scene.stacks[0]!.items).toEqual([]);
     // 被截断的帧已无法访问
-    expect(result.history.frames.some((frame) => frame.scene.stack.length > 0)).toBe(false);
+    expect(result.history.frames.some((frame) => frame.scene.stacks[0]!.items.length > 0)).toBe(false);
   });
 
   it('操作失败不产生帧，历史对象保持不变', () => {
     let history = createHistory();
     history = mustExecute(history, { type: 'array:set', values: '1' });
-    const result = executeOperation(history, { type: 'array:delete', index: 99 });
+    const result = executeOp(history, { type: 'array:delete', index: 99 });
     expect(result.ok).toBe(false);
     expect(history.frames).toHaveLength(2);
     expect(history.pointer).toBe(1);

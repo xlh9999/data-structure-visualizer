@@ -20,7 +20,16 @@ import {
   VAR_KIND_LABELS,
 } from './values';
 import type { Lookup, MutCtx, Primitive, Value } from './values';
-import { DEFAULT_QUEUE_CAPACITY } from './scene';
+import {
+  createInstance,
+  DEFAULT_QUEUE_CAPACITY,
+  INSTANCE_KIND_LABELS,
+  INSTANCE_KINDS,
+  instancesOf,
+  MAX_INSTANCE_NAME_LENGTH,
+  MAX_INSTANCES_PER_KIND,
+  nextInstanceName,
+} from './scene';
 import {
   buildTreeFromLevelOrder,
   defaultNodeName,
@@ -33,19 +42,27 @@ import {
   treeMap,
 } from './tree';
 import type {
+  ArrayInstance,
   CallFrame,
-  MatrixCell,
-  RuntimeValue,
-  VarDef,
   GraphEdge,
+  GraphInstance,
   GraphNode,
+  Highlight,
+  InstanceKind,
+  MatrixCell,
+  MatrixInstance,
   Operation,
   OperationResult,
+  QueueInstance,
   QueueKind,
   RecursionPlan,
+  RuntimeValue,
   Scene,
+  StackInstance,
+  TreeInstance,
   TreeNode,
   ValueItem,
+  VarDef,
 } from './types';
 
 export const MAX_VALUE_LENGTH = 24;
@@ -60,6 +77,7 @@ export const MAX_NOTE_LENGTH = 200;
 export const MAX_CALL_DEPTH = 200;
 
 const QUEUE_KINDS: ReadonlySet<string> = new Set<QueueKind>(['simple', 'deque', 'circular']);
+const INSTANCE_KIND_SET: ReadonlySet<string> = new Set<string>(INSTANCE_KINDS);
 
 function fail(error: string): OperationResult {
   return { ok: false, error };
@@ -137,12 +155,48 @@ function cellLabel(row: number, col: number): string {
   return `a[${row}][${col}]`;
 }
 
-function arrayHighlight(ids: readonly string[]): Scene['highlight'] {
-  return ids.length > 0 ? { area: 'array', ids } : null;
+/* ------------------------------ 实例读写 ------------------------------ */
+
+function tag(name: string): string {
+  return quote(name);
 }
 
-function fullArrayMessage(scene: Scene): string {
-  return `数组已满（${scene.array.length} / ${scene.arrayCapacity}），请先删除元素或扩大容量`;
+function findArray(scene: Scene, target: string): ArrayInstance | undefined {
+  return scene.arrays.find((item) => item.id === target);
+}
+
+function findMatrix(scene: Scene, target: string): MatrixInstance | undefined {
+  return scene.matrices.find((item) => item.id === target);
+}
+
+function findStack(scene: Scene, target: string): StackInstance | undefined {
+  return scene.stacks.find((item) => item.id === target);
+}
+
+function findQueue(scene: Scene, target: string): QueueInstance | undefined {
+  return scene.queues.find((item) => item.id === target);
+}
+
+function findTree(scene: Scene, target: string): TreeInstance | undefined {
+  return scene.trees.find((item) => item.id === target);
+}
+
+function findGraph(scene: Scene, target: string): GraphInstance | undefined {
+  return scene.graphs.find((item) => item.id === target);
+}
+
+function notFound(kind: InstanceKind): string {
+  return `找不到指定的${INSTANCE_KIND_LABELS[kind]}实例，请先选择或新建一个实例`;
+}
+
+function highlightOf(
+  area: Highlight['area'],
+  instanceId: string | null,
+  ids: readonly string[],
+  note?: string,
+): Highlight | null {
+  if (ids.length === 0) return null;
+  return { area, instanceId, ids, ...(note ? { note } : {}) };
 }
 
 /* ------------------------------ 递归执行 ------------------------------ */
@@ -348,16 +402,123 @@ function popFrame(
         reason: reason.log,
       },
     ],
-    highlight: parent ? { area: 'call', ids: [parent.id], note: '返回后继续执行' } : null,
+    highlight: parent
+      ? { area: 'call', instanceId: null, ids: [parent.id], note: '返回后继续执行' }
+      : null,
     operation: operationMeta(operationType),
     description: `${frameName(top)}${reason.phrase}${skipped}，${outcome}。${record}${tail}`,
     callReturn: { frameId: top.id, fn: top.fn, value },
   });
 }
 
+/** 把某个类型的实例列表整体换掉。 */
+function withInstances(scene: Scene, kind: InstanceKind, list: readonly { readonly id: string }[]): Scene {
+  switch (kind) {
+    case 'array':
+      return { ...scene, arrays: list as readonly ArrayInstance[] };
+    case 'matrix':
+      return { ...scene, matrices: list as readonly MatrixInstance[] };
+    case 'stack':
+      return { ...scene, stacks: list as readonly StackInstance[] };
+    case 'queue':
+      return { ...scene, queues: list as readonly QueueInstance[] };
+    case 'tree':
+      return { ...scene, trees: list as readonly TreeInstance[] };
+    case 'graph':
+      return { ...scene, graphs: list as readonly GraphInstance[] };
+  }
+}
+
 export function applyOperation(scene: Scene, op: Operation): OperationResult {
   switch (op.type) {
+    /* ------------------------------ 实例管理 ------------------------------ */
+
+    case 'instance:add': {
+      if (!INSTANCE_KIND_SET.has(op.kind)) return fail('未知的结构类型');
+      const list = instancesOf(scene, op.kind);
+      if (list.length >= MAX_INSTANCES_PER_KIND) {
+        return fail(`每种结构最多创建 ${MAX_INSTANCES_PER_KIND} 个实例`);
+      }
+      const typed = op.name?.trim();
+      let name = typed && typed.length > 0 ? typed : nextInstanceName(scene, op.kind);
+      if (Array.from(name).length > MAX_INSTANCE_NAME_LENGTH) {
+        return fail(`实例名最多 ${MAX_INSTANCE_NAME_LENGTH} 个字符`);
+      }
+      if (list.some((item) => item.name === name)) {
+        return fail(`已经有同名的${INSTANCE_KIND_LABELS[op.kind]}实例「${name}」`);
+      }
+      const id = `n${scene.instanceSeq}`;
+      const created = createInstance(op.kind, id, name);
+      const next = withInstances(scene, op.kind, [...list, created]);
+      return success({
+        ...next,
+        instanceSeq: scene.instanceSeq + 1,
+        highlight: null,
+        operation: operationMeta('instance:add', id),
+        description: `新建${INSTANCE_KIND_LABELS[op.kind]}实例 ${tag(name)}，现在共 ${
+          list.length + 1
+        } 个。`,
+        callReturn: null,
+      });
+    }
+
+    case 'instance:remove': {
+      if (!INSTANCE_KIND_SET.has(op.kind)) return fail('未知的结构类型');
+      const list = instancesOf(scene, op.kind);
+      const target = list.find((item) => item.id === op.id);
+      if (!target) return fail(notFound(op.kind));
+      if (list.length <= 1) {
+        return fail(`至少保留一个${INSTANCE_KIND_LABELS[op.kind]}实例`);
+      }
+      const next = withInstances(
+        scene,
+        op.kind,
+        list.filter((item) => item.id !== op.id),
+      );
+      return success({
+        ...next,
+        highlight: null,
+        operation: operationMeta('instance:remove', op.id),
+        description: `删除${INSTANCE_KIND_LABELS[op.kind]}实例 ${tag(target.name)}，现在还剩 ${
+          list.length - 1
+        } 个。`,
+        callReturn: null,
+      });
+    }
+
+    case 'instance:rename': {
+      if (!INSTANCE_KIND_SET.has(op.kind)) return fail('未知的结构类型');
+      const list = instancesOf(scene, op.kind);
+      const target = list.find((item) => item.id === op.id);
+      if (!target) return fail(notFound(op.kind));
+      const name = op.name.trim();
+      if (!name) return fail('实例名不能为空');
+      if (Array.from(name).length > MAX_INSTANCE_NAME_LENGTH) {
+        return fail(`实例名最多 ${MAX_INSTANCE_NAME_LENGTH} 个字符`);
+      }
+      if (name === target.name) return fail('实例名没有变化');
+      if (list.some((item) => item.name === name)) {
+        return fail(`已经有同名的${INSTANCE_KIND_LABELS[op.kind]}实例「${name}」`);
+      }
+      const next = withInstances(
+        scene,
+        op.kind,
+        list.map((item) => (item.id === op.id ? { ...item, name } : item)),
+      );
+      return success({
+        ...next,
+        highlight: null,
+        operation: operationMeta('instance:rename', op.id),
+        description: `把${INSTANCE_KIND_LABELS[op.kind]}实例 ${tag(target.name)} 重命名为 ${tag(name)}。`,
+        callReturn: null,
+      });
+    }
+
+    /* ------------------------------ 数组 ------------------------------ */
+
     case 'array:set': {
+      const instance = findArray(scene, op.target);
+      if (!instance) return fail(notFound('array'));
       const values = parseListInput(op.values);
       if (values.length === 0) {
         return fail('请输入至少一个元素，可用逗号或空格分隔');
@@ -369,7 +530,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         const error = validateValue(value);
         if (error) return fail(error);
       }
-      let capacity = Math.max(scene.arrayCapacity, values.length);
+      let capacity = Math.max(instance.capacity, values.length);
       if (op.capacity !== undefined) {
         const capacityError = validateCapacity(op.capacity);
         if (capacityError) return fail(capacityError);
@@ -379,7 +540,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         capacity = op.capacity;
       }
       let seq = scene.seq;
-      const array: ValueItem[] = values.map((value) => {
+      const items: ValueItem[] = values.map((value) => {
         const item = { id: `a${seq}`, value };
         seq += 1;
         return item;
@@ -387,146 +548,195 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
       return success({
         ...scene,
         seq,
-        array,
-        arrayCapacity: capacity,
+        arrays: scene.arrays.map((item) =>
+          item.id === instance.id ? { ...item, items, capacity } : item,
+        ),
         highlight: null,
-        operation: operationMeta('array:set'),
-        description: `设置数组为 ${formatValueList(values)}，共 ${array.length} 个元素，容量 ${capacity}。`,
+        operation: operationMeta('array:set', instance.id),
+        description: `${tag(instance.name)} 设置数组为 ${formatValueList(values)}，共 ${
+          items.length
+        } 个元素，容量 ${capacity}。`,
         callReturn: null,
       });
     }
 
     case 'array:capacity': {
+      const instance = findArray(scene, op.target);
+      if (!instance) return fail(notFound('array'));
       const error = validateCapacity(op.capacity);
       if (error) return fail(error);
-      if (op.capacity < scene.array.length) {
-        return fail(`容量不能小于当前元素个数 ${scene.array.length}`);
+      if (op.capacity < instance.items.length) {
+        return fail(`容量不能小于当前元素个数 ${instance.items.length}`);
       }
-      if (op.capacity === scene.arrayCapacity) return fail('容量没有变化');
-      const direction = op.capacity > scene.arrayCapacity ? '扩大' : '缩小';
+      if (op.capacity === instance.capacity) return fail('容量没有变化');
+      const direction = op.capacity > instance.capacity ? '扩大' : '缩小';
       return success({
         ...scene,
-        arrayCapacity: op.capacity,
+        arrays: scene.arrays.map((item) =>
+          item.id === instance.id ? { ...item, capacity: op.capacity } : item,
+        ),
         highlight: null,
-        operation: operationMeta('array:capacity'),
-        description: `把数组容量从 ${scene.arrayCapacity} ${direction}到 ${op.capacity}，当前 ${scene.array.length} 个元素。`,
+        operation: operationMeta('array:capacity', instance.id),
+        description: `${tag(instance.name)} 把数组容量从 ${instance.capacity} ${direction}到 ${
+          op.capacity
+        }，当前 ${instance.items.length} 个元素。`,
         callReturn: null,
       });
     }
 
     case 'array:append': {
+      const instance = findArray(scene, op.target);
+      if (!instance) return fail(notFound('array'));
       const valueError = validateValue(op.value);
       if (valueError) return fail(valueError);
-      if (scene.array.length >= scene.arrayCapacity) return fail(fullArrayMessage(scene));
+      if (instance.items.length >= instance.capacity) {
+        return fail(
+          `${tag(instance.name)} 数组已满（${instance.items.length} / ${instance.capacity}），请先删除元素或扩大容量`,
+        );
+      }
       const value = op.value.trim();
       const item: ValueItem = { id: `a${scene.seq}`, value };
-      const array = [...scene.array, item];
+      const items = [...instance.items, item];
       return success({
         ...scene,
         seq: scene.seq + 1,
-        array,
-        highlight: arrayHighlight([item.id]),
-        operation: operationMeta('array:append'),
-        description: `在末尾（索引 ${array.length - 1}）追加元素 ${quote(value)}，数组长度变为 ${array.length} / 容量 ${scene.arrayCapacity}。`,
+        arrays: scene.arrays.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
+        highlight: highlightOf('array', instance.id, [item.id]),
+        operation: operationMeta('array:append', instance.id),
+        description: `${tag(instance.name)} 在末尾（索引 ${items.length - 1}）追加元素 ${quote(
+          value,
+        )}，数组长度变为 ${items.length} / 容量 ${instance.capacity}。`,
         callReturn: null,
       });
     }
 
     case 'array:insert': {
-      const error = validateIndex(op.index, scene.array.length, true);
+      const instance = findArray(scene, op.target);
+      if (!instance) return fail(notFound('array'));
+      const error = validateIndex(op.index, instance.items.length, true);
       if (error) return fail(error);
       const valueError = validateValue(op.value);
       if (valueError) return fail(valueError);
-      if (scene.array.length >= scene.arrayCapacity) return fail(fullArrayMessage(scene));
+      if (instance.items.length >= instance.capacity) {
+        return fail(
+          `${tag(instance.name)} 数组已满（${instance.items.length} / ${instance.capacity}），请先删除元素或扩大容量`,
+        );
+      }
       const value = op.value.trim();
       const item: ValueItem = { id: `a${scene.seq}`, value };
-      const array = [
-        ...scene.array.slice(0, op.index),
+      const items = [
+        ...instance.items.slice(0, op.index),
         item,
-        ...scene.array.slice(op.index),
+        ...instance.items.slice(op.index),
       ];
-      const shifted = scene.array.length - op.index;
+      const shifted = instance.items.length - op.index;
       const detail =
         shifted > 0
-          ? `容量检查通过（${scene.array.length} / ${scene.arrayCapacity}），把索引 ${op.index} 之后的 ${shifted} 个元素整体右移一格`
-          : `容量检查通过（${scene.array.length} / ${scene.arrayCapacity}），直接在末尾放入`;
+          ? `容量检查通过（${instance.items.length} / ${instance.capacity}），把索引 ${op.index} 之后的 ${shifted} 个元素整体右移一格`
+          : `容量检查通过（${instance.items.length} / ${instance.capacity}），直接在末尾放入`;
       return success({
         ...scene,
         seq: scene.seq + 1,
-        array,
-        highlight: arrayHighlight([item.id]),
-        operation: operationMeta('array:insert'),
-        description: `在索引 ${op.index} 处插入元素 ${quote(value)}：${detail}，数组长度变为 ${array.length}。`,
+        arrays: scene.arrays.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
+        highlight: highlightOf('array', instance.id, [item.id]),
+        operation: operationMeta('array:insert', instance.id),
+        description: `${tag(instance.name)} 在索引 ${op.index} 处插入元素 ${quote(value)}：${detail}，数组长度变为 ${
+          items.length
+        }。`,
         callReturn: null,
       });
     }
 
     case 'array:delete': {
-      const error = validateIndex(op.index, scene.array.length, false);
+      const instance = findArray(scene, op.target);
+      if (!instance) return fail(notFound('array'));
+      const error = validateIndex(op.index, instance.items.length, false);
       if (error) return fail(error);
-      const removed = scene.array[op.index];
+      const removed = instance.items[op.index];
       if (!removed) return fail('索引超出范围');
-      const array = scene.array.filter((_, index) => index !== op.index);
-      const shifted = array.length - op.index;
+      const items = instance.items.filter((_, index) => index !== op.index);
+      const shifted = items.length - op.index;
       return success({
         ...scene,
-        array,
+        arrays: scene.arrays.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('array:delete'),
+        operation: operationMeta('array:delete', instance.id),
         description:
           shifted > 0
-            ? `删除索引 ${op.index} 处的元素 ${quote(removed.value)}，后面的 ${shifted} 个元素依次左移一格，数组长度变为 ${array.length}。`
-            : `删除索引 ${op.index} 处的元素 ${quote(removed.value)}，数组长度变为 ${array.length}。`,
+            ? `${tag(instance.name)} 删除索引 ${op.index} 处的元素 ${quote(removed.value)}，后面的 ${shifted} 个元素依次左移一格，数组长度变为 ${items.length}。`
+            : `${tag(instance.name)} 删除索引 ${op.index} 处的元素 ${quote(removed.value)}，数组长度变为 ${items.length}。`,
         callReturn: null,
       });
     }
 
     case 'array:update': {
-      const error = validateIndex(op.index, scene.array.length, false);
+      const instance = findArray(scene, op.target);
+      if (!instance) return fail(notFound('array'));
+      const error = validateIndex(op.index, instance.items.length, false);
       if (error) return fail(error);
       const valueError = validateValue(op.value);
       if (valueError) return fail(valueError);
-      const current = scene.array[op.index];
+      const current = instance.items[op.index];
       if (!current) return fail('索引超出范围');
       const value = op.value.trim();
-      const array = scene.array.map((item, index) =>
+      const items = instance.items.map((item, index) =>
         index === op.index ? { ...item, value } : item,
       );
       return success({
         ...scene,
-        array,
-        highlight: arrayHighlight([current.id]),
-        operation: operationMeta('array:update'),
-        description: `把索引 ${op.index} 处的元素 ${quote(current.value)} 修改为 ${quote(value)}，位置保持不变。`,
+        arrays: scene.arrays.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
+        highlight: highlightOf('array', instance.id, [current.id]),
+        operation: operationMeta('array:update', instance.id),
+        description: `${tag(instance.name)} 把索引 ${op.index} 处的元素 ${quote(current.value)} 修改为 ${quote(
+          value,
+        )}，位置保持不变。`,
         callReturn: null,
       });
     }
 
     case 'array:swap': {
-      const errorI = validateIndex(op.i, scene.array.length, false);
+      const instance = findArray(scene, op.target);
+      if (!instance) return fail(notFound('array'));
+      const errorI = validateIndex(op.i, instance.items.length, false);
       if (errorI) return fail(errorI);
-      const errorJ = validateIndex(op.j, scene.array.length, false);
+      const errorJ = validateIndex(op.j, instance.items.length, false);
       if (errorJ) return fail(errorJ);
       if (op.i === op.j) return fail('两个索引相同，无需交换');
-      const a = scene.array[op.i];
-      const b = scene.array[op.j];
+      const a = instance.items[op.i];
+      const b = instance.items[op.j];
       if (!a || !b) return fail('索引超出范围');
-      const array = scene.array.map((item, index) => {
+      const items = instance.items.map((item, index) => {
         if (index === op.i) return b;
         if (index === op.j) return a;
         return item;
       });
       return success({
         ...scene,
-        array,
-        highlight: arrayHighlight([a.id, b.id]),
-        operation: operationMeta('array:swap'),
-        description: `交换索引 ${op.i}（${quote(a.value)}）与索引 ${op.j}（${quote(b.value)}）：先把两个元素抬出数组，再移动到对方的位置。`,
+        arrays: scene.arrays.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
+        highlight: highlightOf('array', instance.id, [a.id, b.id]),
+        operation: operationMeta('array:swap', instance.id),
+        description: `${tag(instance.name)} 交换索引 ${op.i}（${quote(a.value)}）与索引 ${op.j}（${quote(
+          b.value,
+        )}）：先把两个元素抬出数组，再移动到对方的位置。`,
         callReturn: null,
       });
     }
 
+    /* ------------------------------ 二维数组 ------------------------------ */
+
     case 'matrix:set': {
+      const instance = findMatrix(scene, op.target);
+      if (!instance) return fail(notFound('matrix'));
       const sizeError = validateMatrixSize(op.rows, op.cols);
       if (sizeError) return fail(sizeError);
       const values = parseListInput(op.values);
@@ -540,352 +750,415 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         }
       }
       let seq = scene.seq;
-      const matrix: MatrixCell[] = Array.from({ length: total }, (_, index) => ({
+      const cells: MatrixCell[] = Array.from({ length: total }, (_, index) => ({
         id: `m${seq++}`,
         value: values[index] ?? '',
       }));
       return success({
         ...scene,
         seq,
-        matrixRows: op.rows,
-        matrixCols: op.cols,
-        matrix,
+        matrices: scene.matrices.map((entry) =>
+          entry.id === instance.id ? { ...entry, rows: op.rows, cols: op.cols, cells } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('matrix:set'),
-        description: `把二维数组设为 ${op.rows} 行 × ${op.cols} 列，共 ${total} 格。按行存储：${cellLabel(0, 0)} 的地址是 ${matrixAddress(0, 0, op.cols)}，${cellLabel(1, 0)} 的地址是 ${matrixAddress(1, 0, op.cols)}。`,
+        operation: operationMeta('matrix:set', instance.id),
+        description: `${tag(instance.name)} 把二维数组设为 ${op.rows} 行 × ${op.cols} 列，共 ${total} 格。按行存储：${cellLabel(
+          0,
+          0,
+        )} 的地址是 ${matrixAddress(0, 0, op.cols)}，${cellLabel(1, 0)} 的地址是 ${matrixAddress(
+          1,
+          0,
+          op.cols,
+        )}。`,
         callReturn: null,
       });
     }
 
     case 'matrix:update': {
-      if (scene.matrixRows === 0 || scene.matrixCols === 0) return fail('数组还是空的，请先设置行列');
-      const cellError = validateMatrixCell(op.row, op.col, scene.matrixRows, scene.matrixCols);
+      const instance = findMatrix(scene, op.target);
+      if (!instance) return fail(notFound('matrix'));
+      if (instance.rows === 0 || instance.cols === 0) return fail('数组还是空的，请先设置行列');
+      const cellError = validateMatrixCell(op.row, op.col, instance.rows, instance.cols);
       if (cellError) return fail(cellError);
       const value = op.value.trim();
       if (!value) return fail('单元格的值不能为空');
       if (Array.from(value).length > MAX_VALUE_LENGTH) {
         return fail(`单元格的值最多 ${MAX_VALUE_LENGTH} 个字符`);
       }
-      const index = op.row * scene.matrixCols + op.col;
-      const target = scene.matrix[index];
+      const index = op.row * instance.cols + op.col;
+      const target = instance.cells[index];
       if (!target) return fail('单元格不存在');
-      const matrix = scene.matrix.map((cell, position) =>
+      const cells = instance.cells.map((cell, position) =>
         position === index ? { ...cell, value } : cell,
       );
       return success({
         ...scene,
-        matrix,
-        highlight: { area: 'matrix', ids: [target.id] },
-        operation: operationMeta('matrix:update'),
-        description: `把 ${cellLabel(op.row, op.col)} 从 ${quote(target.value || '空')} 改成 ${quote(value)}：还是同一格，地址 ${matrixAddress(op.row, op.col, scene.matrixCols)} 不变。`,
+        matrices: scene.matrices.map((entry) =>
+          entry.id === instance.id ? { ...entry, cells } : entry,
+        ),
+        highlight: highlightOf('matrix', instance.id, [target.id]),
+        operation: operationMeta('matrix:update', instance.id),
+        description: `${tag(instance.name)} 把 ${cellLabel(op.row, op.col)} 从 ${quote(
+          target.value || '空',
+        )} 改成 ${quote(value)}：还是同一格，地址 ${matrixAddress(
+          op.row,
+          op.col,
+          instance.cols,
+        )} 不变。`,
         callReturn: null,
       });
     }
 
     case 'matrix:insertRow': {
-      if (scene.matrixRows === 0) return fail('数组还是空的，请先设置行列');
-      if (!Number.isInteger(op.row) || op.row < 0 || op.row > scene.matrixRows) {
-        return fail(`插入位置需在 0 到 ${scene.matrixRows} 之间`);
+      const instance = findMatrix(scene, op.target);
+      if (!instance) return fail(notFound('matrix'));
+      if (instance.rows === 0) return fail('数组还是空的，请先设置行列');
+      if (!Number.isInteger(op.row) || op.row < 0 || op.row > instance.rows) {
+        return fail(`插入位置需在 0 到 ${instance.rows} 之间`);
       }
-      if (scene.matrixRows >= MAX_MATRIX_ROWS) return fail(`行数最多 ${MAX_MATRIX_ROWS}`);
+      if (instance.rows >= MAX_MATRIX_ROWS) return fail(`行数最多 ${MAX_MATRIX_ROWS}`);
       let seq = scene.seq;
-      const fresh: MatrixCell[] = Array.from({ length: scene.matrixCols }, () => ({
+      const fresh: MatrixCell[] = Array.from({ length: instance.cols }, () => ({
         id: `m${seq++}`,
         value: '',
       }));
-      const at = op.row * scene.matrixCols;
-      const matrix = [...scene.matrix.slice(0, at), ...fresh, ...scene.matrix.slice(at)];
-      const rows = scene.matrixRows + 1;
+      const at = op.row * instance.cols;
+      const cells = [...instance.cells.slice(0, at), ...fresh, ...instance.cells.slice(at)];
+      const rows = instance.rows + 1;
       return success({
         ...scene,
         seq,
-        matrixRows: rows,
-        matrix,
-        highlight: { area: 'matrix', ids: fresh.map((cell) => cell.id) },
-        operation: operationMeta('matrix:insertRow'),
-        description: `在第 ${op.row} 行前插入一行（${scene.matrixCols} 格），原来的第 ${op.row} 行及之后的行整体下移一行；现在共 ${rows} 行。`,
+        matrices: scene.matrices.map((entry) =>
+          entry.id === instance.id ? { ...entry, rows, cells } : entry,
+        ),
+        highlight: highlightOf('matrix', instance.id, fresh.map((cell) => cell.id)),
+        operation: operationMeta('matrix:insertRow', instance.id),
+        description: `${tag(instance.name)} 在第 ${op.row} 行前插入一行（${instance.cols} 格），原来的第 ${op.row} 行及之后的行整体下移一行；现在共 ${rows} 行。`,
         callReturn: null,
       });
     }
 
     case 'matrix:deleteRow': {
-      if (scene.matrixRows === 0) return fail('数组还是空的，请先设置行列');
-      if (scene.matrixRows <= 1) return fail('至少保留一行');
-      if (!Number.isInteger(op.row) || op.row < 0 || op.row >= scene.matrixRows) {
-        return fail(`行号需在 0 到 ${scene.matrixRows - 1} 之间`);
+      const instance = findMatrix(scene, op.target);
+      if (!instance) return fail(notFound('matrix'));
+      if (instance.rows === 0) return fail('数组还是空的，请先设置行列');
+      if (instance.rows <= 1) return fail('至少保留一行');
+      if (!Number.isInteger(op.row) || op.row < 0 || op.row >= instance.rows) {
+        return fail(`行号需在 0 到 ${instance.rows - 1} 之间`);
       }
-      const at = op.row * scene.matrixCols;
-      const matrix = [
-        ...scene.matrix.slice(0, at),
-        ...scene.matrix.slice(at + scene.matrixCols),
+      const at = op.row * instance.cols;
+      const cells = [
+        ...instance.cells.slice(0, at),
+        ...instance.cells.slice(at + instance.cols),
       ];
-      const rows = scene.matrixRows - 1;
+      const rows = instance.rows - 1;
       return success({
         ...scene,
-        matrixRows: rows,
-        matrix,
+        matrices: scene.matrices.map((entry) =>
+          entry.id === instance.id ? { ...entry, rows, cells } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('matrix:deleteRow'),
-        description: `删除第 ${op.row} 行（${scene.matrixCols} 格），后面的行整体上移一行；现在共 ${rows} 行。`,
+        operation: operationMeta('matrix:deleteRow', instance.id),
+        description: `${tag(instance.name)} 删除第 ${op.row} 行（${instance.cols} 格），后面的行整体上移一行；现在共 ${rows} 行。`,
         callReturn: null,
       });
     }
 
     case 'matrix:insertCol': {
-      if (scene.matrixCols === 0) return fail('数组还是空的，请先设置行列');
-      if (!Number.isInteger(op.col) || op.col < 0 || op.col > scene.matrixCols) {
-        return fail(`插入位置需在 0 到 ${scene.matrixCols} 之间`);
+      const instance = findMatrix(scene, op.target);
+      if (!instance) return fail(notFound('matrix'));
+      if (instance.cols === 0) return fail('数组还是空的，请先设置行列');
+      if (!Number.isInteger(op.col) || op.col < 0 || op.col > instance.cols) {
+        return fail(`插入位置需在 0 到 ${instance.cols} 之间`);
       }
-      if (scene.matrixCols >= MAX_MATRIX_COLS) return fail(`列数最多 ${MAX_MATRIX_COLS}`);
+      if (instance.cols >= MAX_MATRIX_COLS) return fail(`列数最多 ${MAX_MATRIX_COLS}`);
       let seq = scene.seq;
-      const matrix: MatrixCell[] = [];
+      const cells: MatrixCell[] = [];
       const freshIds: string[] = [];
-      for (let row = 0; row < scene.matrixRows; row += 1) {
-        const base = row * scene.matrixCols;
-        const rowCells = scene.matrix.slice(base, base + scene.matrixCols);
+      for (let row = 0; row < instance.rows; row += 1) {
+        const base = row * instance.cols;
+        const rowCells = instance.cells.slice(base, base + instance.cols);
         const fresh: MatrixCell = { id: `m${seq++}`, value: '' };
         freshIds.push(fresh.id);
-        matrix.push(
-          ...rowCells.slice(0, op.col),
-          fresh,
-          ...rowCells.slice(op.col),
-        );
+        cells.push(...rowCells.slice(0, op.col), fresh, ...rowCells.slice(op.col));
       }
-      const cols = scene.matrixCols + 1;
+      const cols = instance.cols + 1;
       return success({
         ...scene,
         seq,
-        matrixCols: cols,
-        matrix,
-        highlight: { area: 'matrix', ids: freshIds },
-        operation: operationMeta('matrix:insertCol'),
-        description: `在第 ${op.col} 列前插入一列（${scene.matrixRows} 格），原来的第 ${op.col} 列及之后整体右移一列；现在共 ${cols} 列。`,
+        matrices: scene.matrices.map((entry) =>
+          entry.id === instance.id ? { ...entry, cols, cells } : entry,
+        ),
+        highlight: highlightOf('matrix', instance.id, freshIds),
+        operation: operationMeta('matrix:insertCol', instance.id),
+        description: `${tag(instance.name)} 在第 ${op.col} 列前插入一列（${instance.rows} 格），原来的第 ${op.col} 列及之后整体右移一列；现在共 ${cols} 列。`,
         callReturn: null,
       });
     }
 
     case 'matrix:deleteCol': {
-      if (scene.matrixCols === 0) return fail('数组还是空的，请先设置行列');
-      if (scene.matrixCols <= 1) return fail('至少保留一列');
-      if (!Number.isInteger(op.col) || op.col < 0 || op.col >= scene.matrixCols) {
-        return fail(`列号需在 0 到 ${scene.matrixCols - 1} 之间`);
+      const instance = findMatrix(scene, op.target);
+      if (!instance) return fail(notFound('matrix'));
+      if (instance.cols === 0) return fail('数组还是空的，请先设置行列');
+      if (instance.cols <= 1) return fail('至少保留一列');
+      if (!Number.isInteger(op.col) || op.col < 0 || op.col >= instance.cols) {
+        return fail(`列号需在 0 到 ${instance.cols - 1} 之间`);
       }
-      const matrix: MatrixCell[] = [];
-      for (let row = 0; row < scene.matrixRows; row += 1) {
-        const base = row * scene.matrixCols;
-        const rowCells = scene.matrix.slice(base, base + scene.matrixCols);
-        matrix.push(...rowCells.filter((_, index) => index !== op.col));
+      const cells: MatrixCell[] = [];
+      for (let row = 0; row < instance.rows; row += 1) {
+        const base = row * instance.cols;
+        const rowCells = instance.cells.slice(base, base + instance.cols);
+        cells.push(...rowCells.filter((_, index) => index !== op.col));
       }
-      const cols = scene.matrixCols - 1;
+      const cols = instance.cols - 1;
       return success({
         ...scene,
-        matrixCols: cols,
-        matrix,
+        matrices: scene.matrices.map((entry) =>
+          entry.id === instance.id ? { ...entry, cols, cells } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('matrix:deleteCol'),
-        description: `删除第 ${op.col} 列（${scene.matrixRows} 格），后面的列整体左移一列；现在共 ${cols} 列。`,
+        operation: operationMeta('matrix:deleteCol', instance.id),
+        description: `${tag(instance.name)} 删除第 ${op.col} 列（${instance.rows} 格），后面的列整体左移一列；现在共 ${cols} 列。`,
         callReturn: null,
       });
     }
 
+    /* ------------------------------ 栈 ------------------------------ */
+
     case 'stack:push': {
+      const instance = findStack(scene, op.target);
+      if (!instance) return fail(notFound('stack'));
       const valueError = validateValue(op.value);
       if (valueError) return fail(valueError);
-      if (scene.stack.length >= MAX_STACK_ITEMS) {
+      if (instance.items.length >= MAX_STACK_ITEMS) {
         return fail(`栈最多支持 ${MAX_STACK_ITEMS} 个元素`);
       }
       const value = op.value.trim();
       const item: ValueItem = { id: `s${scene.seq}`, value };
-      const stack = [...scene.stack, item];
+      const items = [...instance.items, item];
       return success({
         ...scene,
         seq: scene.seq + 1,
-        stack,
-        highlight: { area: 'stack', ids: [item.id] },
-        operation: operationMeta('stack:push'),
-        description: `把元素 ${quote(value)} 压入栈顶，栈深度变为 ${stack.length}。`,
+        stacks: scene.stacks.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
+        highlight: highlightOf('stack', instance.id, [item.id]),
+        operation: operationMeta('stack:push', instance.id),
+        description: `${tag(instance.name)} 把元素 ${quote(value)} 压入栈顶，栈深度变为 ${items.length}。`,
         callReturn: null,
       });
     }
 
     case 'stack:pop': {
-      const top = scene.stack[scene.stack.length - 1];
-      if (!top) return fail('栈为空，无法执行 pop');
-      const stack = scene.stack.slice(0, -1);
+      const instance = findStack(scene, op.target);
+      if (!instance) return fail(notFound('stack'));
+      const top = instance.items[instance.items.length - 1];
+      if (!top) return fail(`${tag(instance.name)} 栈为空，无法执行 pop`);
+      const items = instance.items.slice(0, -1);
       return success({
         ...scene,
-        stack,
+        stacks: scene.stacks.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('stack:pop'),
-        description: `弹出栈顶元素 ${quote(top.value)}，栈深度变为 ${stack.length}。`,
+        operation: operationMeta('stack:pop', instance.id),
+        description: `${tag(instance.name)} 弹出栈顶元素 ${quote(top.value)}，栈深度变为 ${items.length}。`,
         callReturn: null,
       });
     }
 
     case 'stack:peek': {
-      const top = scene.stack[scene.stack.length - 1];
-      if (!top) return fail('栈为空，无法执行 peek');
+      const instance = findStack(scene, op.target);
+      if (!instance) return fail(notFound('stack'));
+      const top = instance.items[instance.items.length - 1];
+      if (!top) return fail(`${tag(instance.name)} 栈为空，无法执行 peek`);
       return success({
         ...scene,
-        highlight: { area: 'stack', ids: [top.id], note: '栈顶元素' },
-        operation: operationMeta('stack:peek'),
-        description: `查看栈顶元素 ${quote(top.value)}，栈内容保持不变。`,
+        highlight: highlightOf('stack', instance.id, [top.id], '栈顶元素'),
+        operation: operationMeta('stack:peek', instance.id),
+        description: `${tag(instance.name)} 查看栈顶元素 ${quote(top.value)}，栈内容保持不变。`,
         callReturn: null,
       });
     }
 
+    /* ------------------------------ 队列 ------------------------------ */
+
     case 'queue:configure': {
+      const instance = findQueue(scene, op.target);
+      if (!instance) return fail(notFound('queue'));
       if (!QUEUE_KINDS.has(op.kind)) return fail('未知的队列类型');
-      let capacity = scene.queueCapacity;
+      let capacity = instance.capacity;
       if (op.kind === 'circular') {
         const wanted =
           op.capacity ??
-          Math.max(scene.queueCapacity, scene.queue.length, DEFAULT_QUEUE_CAPACITY);
+          Math.max(instance.capacity, instance.items.length, DEFAULT_QUEUE_CAPACITY);
         if (!Number.isInteger(wanted)) return fail('请输入有效的整数容量');
         if (wanted < MIN_CIRCULAR_CAPACITY || wanted > MAX_CIRCULAR_CAPACITY) {
           return fail(`循环队列容量需在 ${MIN_CIRCULAR_CAPACITY} 到 ${MAX_CIRCULAR_CAPACITY} 之间`);
         }
-        if (wanted < scene.queue.length) {
-          return fail(`容量不能小于当前队列长度 ${scene.queue.length}`);
+        if (wanted < instance.items.length) {
+          return fail(`容量不能小于当前队列长度 ${instance.items.length}`);
         }
         capacity = wanted;
       }
-      if (op.kind === scene.queueKind && capacity === scene.queueCapacity) {
+      if (op.kind === instance.kind && capacity === instance.capacity) {
         return fail('队列类型没有变化');
       }
       const label = QUEUE_KIND_LABELS[op.kind];
       const description =
         op.kind === 'circular'
-          ? `切换为${label}，容量 ${capacity}，队首回到槽位 0。`
+          ? `${tag(instance.name)} 切换为${label}，容量 ${capacity}，队首回到槽位 0。`
           : op.kind === 'deque'
-            ? `切换为${label}：队首和队尾都可以入队、出队。`
-            : `切换为${label}：只能从队尾入队、从队首出队。`;
+            ? `${tag(instance.name)} 切换为${label}：队首和队尾都可以入队、出队。`
+            : `${tag(instance.name)} 切换为${label}：只能从队尾入队、从队首出队。`;
       return success({
         ...scene,
-        queueKind: op.kind,
-        queueCapacity: capacity,
-        queueHead: 0,
+        queues: scene.queues.map((entry) =>
+          entry.id === instance.id
+            ? { ...entry, kind: op.kind, capacity, head: 0 }
+            : entry,
+        ),
         highlight: null,
-        operation: operationMeta('queue:configure'),
+        operation: operationMeta('queue:configure', instance.id),
         description,
         callReturn: null,
       });
     }
 
     case 'queue:enqueue': {
+      const instance = findQueue(scene, op.target);
+      if (!instance) return fail(notFound('queue'));
       const valueError = validateValue(op.value);
       if (valueError) return fail(valueError);
-      const circular = scene.queueKind === 'circular';
-      if (circular && scene.queue.length >= scene.queueCapacity) {
-        return fail(`循环队列已满（${scene.queue.length} / ${scene.queueCapacity}），请先出队`);
+      const circular = instance.kind === 'circular';
+      if (circular && instance.items.length >= instance.capacity) {
+        return fail(
+          `${tag(instance.name)} 循环队列已满（${instance.items.length} / ${instance.capacity}），请先出队`,
+        );
       }
-      if (!circular && scene.queue.length >= MAX_QUEUE_ITEMS) {
+      if (!circular && instance.items.length >= MAX_QUEUE_ITEMS) {
         return fail(`队列最多支持 ${MAX_QUEUE_ITEMS} 个元素`);
       }
       const value = op.value.trim();
       const item: ValueItem = { id: `q${scene.seq}`, value };
-      const queue = [...scene.queue, item];
-      const slot = queueSlotOf(
-        scene.queueKind,
-        scene.queueCapacity,
-        scene.queueHead,
-        queue.length - 1,
-      );
+      const items = [...instance.items, item];
+      const slot = queueSlotOf(instance.kind, instance.capacity, instance.head, items.length - 1);
       return success({
         ...scene,
         seq: scene.seq + 1,
-        queue,
-        highlight: { area: 'queue', ids: [item.id] },
-        operation: operationMeta('queue:enqueue'),
+        queues: scene.queues.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
+        highlight: highlightOf('queue', instance.id, [item.id]),
+        operation: operationMeta('queue:enqueue', instance.id),
         description: circular
-          ? `把元素 ${quote(value)} 加入队尾（槽位 ${slot}），队列长度变为 ${queue.length} / 容量 ${scene.queueCapacity}。`
-          : `把元素 ${quote(value)} 加入队尾，队列长度变为 ${queue.length}。`,
+          ? `${tag(instance.name)} 把元素 ${quote(value)} 加入队尾（槽位 ${slot}），队列长度变为 ${items.length} / 容量 ${instance.capacity}。`
+          : `${tag(instance.name)} 把元素 ${quote(value)} 加入队尾，队列长度变为 ${items.length}。`,
         callReturn: null,
       });
     }
 
     case 'queue:dequeue': {
-      const front = scene.queue[0];
-      if (!front) return fail('队列为空，无法执行 dequeue');
-      const queue = scene.queue.slice(1);
-      const circular = scene.queueKind === 'circular';
+      const instance = findQueue(scene, op.target);
+      if (!instance) return fail(notFound('queue'));
+      const front = instance.items[0];
+      if (!front) return fail(`${tag(instance.name)} 队列为空，无法执行 dequeue`);
+      const items = instance.items.slice(1);
+      const circular = instance.kind === 'circular';
       const head = circular
-        ? queue.length === 0
+        ? items.length === 0
           ? 0
-          : (scene.queueHead + 1) % scene.queueCapacity
+          : (instance.head + 1) % instance.capacity
         : 0;
       return success({
         ...scene,
-        queue,
-        queueHead: head,
+        queues: scene.queues.map((entry) =>
+          entry.id === instance.id ? { ...entry, items, head } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('queue:dequeue'),
+        operation: operationMeta('queue:dequeue', instance.id),
         description: circular
-          ? `从队首（槽位 ${scene.queueHead}）移除元素 ${quote(front.value)}，队首移动到槽位 ${head}，队列长度变为 ${queue.length} / 容量 ${scene.queueCapacity}。`
-          : `从队首移除元素 ${quote(front.value)}，队列长度变为 ${queue.length}。`,
+          ? `${tag(instance.name)} 从队首（槽位 ${instance.head}）移除元素 ${quote(front.value)}，队首移动到槽位 ${head}，队列长度变为 ${items.length} / 容量 ${instance.capacity}。`
+          : `${tag(instance.name)} 从队首移除元素 ${quote(front.value)}，队列长度变为 ${items.length}。`,
         callReturn: null,
       });
     }
 
     case 'queue:pushFront': {
-      if (scene.queueKind !== 'deque') {
+      const instance = findQueue(scene, op.target);
+      if (!instance) return fail(notFound('queue'));
+      if (instance.kind !== 'deque') {
         return fail('只有双向队列支持队首入队，请先切换队列类型');
       }
       const valueError = validateValue(op.value);
       if (valueError) return fail(valueError);
-      if (scene.queue.length >= MAX_QUEUE_ITEMS) {
+      if (instance.items.length >= MAX_QUEUE_ITEMS) {
         return fail(`队列最多支持 ${MAX_QUEUE_ITEMS} 个元素`);
       }
       const value = op.value.trim();
       const item: ValueItem = { id: `q${scene.seq}`, value };
-      const queue = [item, ...scene.queue];
+      const items = [item, ...instance.items];
       return success({
         ...scene,
         seq: scene.seq + 1,
-        queue,
-        highlight: { area: 'queue', ids: [item.id] },
-        operation: operationMeta('queue:pushFront'),
-        description: `把元素 ${quote(value)} 加入队首，队列长度变为 ${queue.length}。`,
+        queues: scene.queues.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
+        highlight: highlightOf('queue', instance.id, [item.id]),
+        operation: operationMeta('queue:pushFront', instance.id),
+        description: `${tag(instance.name)} 把元素 ${quote(value)} 加入队首，队列长度变为 ${items.length}。`,
         callReturn: null,
       });
     }
 
     case 'queue:popBack': {
-      if (scene.queueKind !== 'deque') {
+      const instance = findQueue(scene, op.target);
+      if (!instance) return fail(notFound('queue'));
+      if (instance.kind !== 'deque') {
         return fail('只有双向队列支持队尾出队，请先切换队列类型');
       }
-      const back = scene.queue[scene.queue.length - 1];
-      if (!back) return fail('队列为空，无法执行 popBack');
-      const queue = scene.queue.slice(0, -1);
+      const back = instance.items[instance.items.length - 1];
+      if (!back) return fail(`${tag(instance.name)} 队列为空，无法执行 popBack`);
+      const items = instance.items.slice(0, -1);
       return success({
         ...scene,
-        queue,
+        queues: scene.queues.map((entry) =>
+          entry.id === instance.id ? { ...entry, items } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('queue:popBack'),
-        description: `从队尾移除元素 ${quote(back.value)}，队列长度变为 ${queue.length}。`,
+        operation: operationMeta('queue:popBack', instance.id),
+        description: `${tag(instance.name)} 从队尾移除元素 ${quote(back.value)}，队列长度变为 ${items.length}。`,
         callReturn: null,
       });
     }
 
+    /* ------------------------------ 树 ------------------------------ */
+
     case 'tree:set': {
+      const instance = findTree(scene, op.target);
+      if (!instance) return fail(notFound('tree'));
       const parsed = parseLevelOrder(op.values);
       if (!parsed.ok) return fail(parsed.error);
       const built = buildTreeFromLevelOrder(parsed.slots, scene.seq);
       return success({
         ...scene,
         seq: built.nextSeq,
-        tree: built.nodes,
+        trees: scene.trees.map((entry) =>
+          entry.id === instance.id ? { ...entry, nodes: built.nodes } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('tree:set'),
-        description: `按层序设置二叉树，共 ${built.nodes.length} 个节点。`,
+        operation: operationMeta('tree:set', instance.id),
+        description: `${tag(instance.name)} 按层序设置二叉树，共 ${built.nodes.length} 个节点。`,
         callReturn: null,
       });
     }
 
     case 'tree:insert': {
+      const instance = findTree(scene, op.target);
+      if (!instance) return fail(notFound('tree'));
       const typed = op.value.trim();
       if (typed.length > MAX_VALUE_LENGTH) return fail(`节点值最多 ${MAX_VALUE_LENGTH} 个字符`);
-      if (scene.tree.length === 0) {
+      if (instance.nodes.length === 0) {
         if (!typed) return fail('树为空，请填写根节点的值');
         const root: TreeNode = {
           id: `t${scene.seq}`,
@@ -897,18 +1170,20 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         return success({
           ...scene,
           seq: scene.seq + 1,
-          tree: [root],
-          highlight: { area: 'tree', ids: [root.id] },
-          operation: operationMeta('tree:insert'),
-          description: `树为空，插入根节点 ${quote(typed)}。`,
+          trees: scene.trees.map((entry) =>
+            entry.id === instance.id ? { ...entry, nodes: [root] } : entry,
+          ),
+          highlight: highlightOf('tree', instance.id, [root.id]),
+          operation: operationMeta('tree:insert', instance.id),
+          description: `${tag(instance.name)} 树为空，插入根节点 ${quote(typed)}。`,
           callReturn: null,
         });
       }
-      if (scene.tree.length >= MAX_TREE_NODES) {
+      if (instance.nodes.length >= MAX_TREE_NODES) {
         return fail(`树最多支持 ${MAX_TREE_NODES} 个节点`);
       }
 
-      const byId = treeMap(scene.tree);
+      const byId = treeMap(instance.nodes);
       let parent: TreeNode | undefined;
       let side: 'left' | 'right';
       let auto = false;
@@ -919,12 +1194,12 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         const occupied = op.side === 'left' ? parent.leftId : parent.rightId;
         if (occupied) {
           return fail(
-            `${describeTreeNode(scene.tree, parent)} 的${op.side === 'left' ? '左' : '右'}子位置已有节点`,
+            `${describeTreeNode(instance.nodes, parent)} 的${op.side === 'left' ? '左' : '右'}子位置已有节点`,
           );
         }
         side = op.side;
       } else {
-        const slot = findFirstEmptySlot(scene.tree);
+        const slot = findFirstEmptySlot(instance.nodes);
         if (!slot) return fail('树已没有空位，无法继续插入');
         parent = byId.get(slot.parentId);
         if (!parent) return fail('找不到指定的父节点');
@@ -932,7 +1207,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         auto = true;
       }
 
-      const depth = depthOf(scene.tree, parent.id) + 1;
+      const depth = depthOf(instance.nodes, parent.id) + 1;
       if (depth > MAX_TREE_DEPTH) {
         return fail(`树的最大深度为 ${MAX_TREE_DEPTH} 层`);
       }
@@ -946,7 +1221,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         leftId: null,
         rightId: null,
       };
-      const tree = scene.tree
+      const nodes = instance.nodes
         .map((item) =>
           item.id === parent.id
             ? { ...item, ...(side === 'left' ? { leftId: node.id } : { rightId: node.id }) }
@@ -957,40 +1232,53 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
       return success({
         ...scene,
         seq: scene.seq + 1,
-        tree,
-        highlight: { area: 'tree', ids: [node.id] },
-        operation: operationMeta('tree:insert'),
-        description: `${auto ? '按层序找到第一个空位，' : ''}在 ${describeTreeNode(scene.tree, parent)} 的${sideLabel}子位置插入节点 ${quote(value)}${typed ? '' : '（未填写节点值，按位置自动命名）'}。`,
+        trees: scene.trees.map((entry) =>
+          entry.id === instance.id ? { ...entry, nodes } : entry,
+        ),
+        highlight: highlightOf('tree', instance.id, [node.id]),
+        operation: operationMeta('tree:insert', instance.id),
+        description: `${tag(instance.name)} ${auto ? '按层序找到第一个空位，' : ''}在 ${describeTreeNode(
+          instance.nodes,
+          parent,
+        )} 的${sideLabel}子位置插入节点 ${quote(value)}${typed ? '' : '（未填写节点值，按位置自动命名）'}。`,
         callReturn: null,
       });
     }
 
     case 'tree:update': {
-      const node = treeMap(scene.tree).get(op.nodeId);
+      const instance = findTree(scene, op.target);
+      if (!instance) return fail(notFound('tree'));
+      const node = treeMap(instance.nodes).get(op.nodeId);
       if (!node) return fail('找不到指定的节点');
       const valueError = validateValue(op.value);
       if (valueError) return fail(valueError);
       const value = op.value.trim();
-      const tree = scene.tree.map((item) =>
+      const nodes = instance.nodes.map((item) =>
         item.id === node.id ? { ...item, value } : item,
       );
       return success({
         ...scene,
-        tree,
-        highlight: { area: 'tree', ids: [node.id] },
-        operation: operationMeta('tree:update'),
-        description: `把 ${describeTreeNode(scene.tree, node)} 的值修改为 ${quote(value)}。`,
+        trees: scene.trees.map((entry) =>
+          entry.id === instance.id ? { ...entry, nodes } : entry,
+        ),
+        highlight: highlightOf('tree', instance.id, [node.id]),
+        operation: operationMeta('tree:update', instance.id),
+        description: `${tag(instance.name)} 把 ${describeTreeNode(instance.nodes, node)} 的值修改为 ${quote(
+          value,
+        )}。`,
         callReturn: null,
       });
     }
 
     case 'tree:delete': {
-      const node = treeMap(scene.tree).get(op.nodeId);
+      const instance = findTree(scene, op.target);
+      if (!instance) return fail(notFound('tree'));
+      const node = treeMap(instance.nodes).get(op.nodeId);
       if (!node) return fail('找不到指定的节点');
       if (node.leftId || node.rightId) {
         return fail(`节点 ${quote(node.value)} 还有子节点，只能先删除叶子节点`);
       }
-      const tree = scene.tree
+      const nodes = instance.nodes
         .filter((item) => item.id !== node.id)
         .map((item) => {
           if (item.id !== node.parentId) return item;
@@ -1002,41 +1290,51 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         });
       return success({
         ...scene,
-        tree,
+        trees: scene.trees.map((entry) =>
+          entry.id === instance.id ? { ...entry, nodes } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('tree:delete'),
-        description: `删除叶子节点 ${quote(node.value)}，树剩余 ${tree.length} 个节点。`,
+        operation: operationMeta('tree:delete', instance.id),
+        description: `${tag(instance.name)} 删除叶子节点 ${quote(node.value)}，树剩余 ${nodes.length} 个节点。`,
         callReturn: null,
       });
     }
 
+    /* ------------------------------ 图 ------------------------------ */
+
     case 'graph:addNode': {
+      const instance = findGraph(scene, op.target);
+      if (!instance) return fail(notFound('graph'));
       const valueError = validateValue(op.value, '顶点值');
       if (valueError) return fail(valueError);
-      if (scene.graphNodes.length >= MAX_GRAPH_NODES) {
+      if (instance.nodes.length >= MAX_GRAPH_NODES) {
         return fail(`图最多支持 ${MAX_GRAPH_NODES} 个顶点`);
       }
       const value = op.value.trim();
       const node: GraphNode = { id: `g${scene.seq}`, value };
-      const graphNodes = [...scene.graphNodes, node];
+      const nodes = [...instance.nodes, node];
       return success({
         ...scene,
         seq: scene.seq + 1,
-        graphNodes,
-        highlight: { area: 'graph', ids: [node.id] },
-        operation: operationMeta('graph:addNode'),
-        description: `添加顶点 ${quote(value)}，图共有 ${graphNodes.length} 个顶点。`,
+        graphs: scene.graphs.map((entry) =>
+          entry.id === instance.id ? { ...entry, nodes } : entry,
+        ),
+        highlight: highlightOf('graph', instance.id, [node.id]),
+        operation: operationMeta('graph:addNode', instance.id),
+        description: `${tag(instance.name)} 添加顶点 ${quote(value)}，图共有 ${nodes.length} 个顶点。`,
         callReturn: null,
       });
     }
 
     case 'graph:addNodes': {
+      const instance = findGraph(scene, op.target);
+      if (!instance) return fail(notFound('graph'));
       const values = parseListInput(op.values);
       if (values.length === 0) return fail('请输入至少一个顶点，可用逗号或空格分隔');
-      if (scene.graphNodes.length + values.length > MAX_GRAPH_NODES) {
+      if (instance.nodes.length + values.length > MAX_GRAPH_NODES) {
         return fail(
-          `图最多支持 ${MAX_GRAPH_NODES} 个顶点，现在已有 ${scene.graphNodes.length} 个，最多还能加 ${Math.max(
-            MAX_GRAPH_NODES - scene.graphNodes.length,
+          `图最多支持 ${MAX_GRAPH_NODES} 个顶点，现在已有 ${instance.nodes.length} 个，最多还能加 ${Math.max(
+            MAX_GRAPH_NODES - instance.nodes.length,
             0,
           )} 个`,
         );
@@ -1047,78 +1345,108 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
       }
       let seq = scene.seq;
       const added: GraphNode[] = values.map((value) => ({ id: `g${seq++}`, value }));
-      const graphNodes = [...scene.graphNodes, ...added];
+      const nodes = [...instance.nodes, ...added];
       return success({
         ...scene,
         seq,
-        graphNodes,
-        highlight: { area: 'graph', ids: added.map((node) => node.id) },
-        operation: operationMeta('graph:addNodes'),
+        graphs: scene.graphs.map((entry) =>
+          entry.id === instance.id ? { ...entry, nodes } : entry,
+        ),
+        highlight: highlightOf('graph', instance.id, added.map((node) => node.id)),
+        operation: operationMeta('graph:addNodes', instance.id),
         description:
           values.length === 1
-            ? `添加顶点 ${quote(values[0]!)}，图共有 ${graphNodes.length} 个顶点。`
-            : `一次性添加 ${values.length} 个顶点 ${values.map((value) => quote(value)).join('、')}，图共有 ${graphNodes.length} 个顶点。`,
+            ? `${tag(instance.name)} 添加顶点 ${quote(values[0]!)}，图共有 ${nodes.length} 个顶点。`
+            : `${tag(instance.name)} 一次性添加 ${values.length} 个顶点 ${values
+                .map((value) => quote(value))
+                .join('、')}，图共有 ${nodes.length} 个顶点。`,
         callReturn: null,
       });
     }
 
     case 'graph:removeNode': {
-      const node = scene.graphNodes.find((item) => item.id === op.nodeId);
+      const instance = findGraph(scene, op.target);
+      if (!instance) return fail(notFound('graph'));
+      const node = instance.nodes.find((item) => item.id === op.nodeId);
       if (!node) return fail('找不到指定的顶点');
-      const graphNodes = scene.graphNodes.filter((item) => item.id !== node.id);
-      const graphEdges = scene.graphEdges.filter(
+      const nodes = instance.nodes.filter((item) => item.id !== node.id);
+      const edges = instance.edges.filter(
         (edge) => edge.from !== node.id && edge.to !== node.id,
       );
-      const removedEdges = scene.graphEdges.length - graphEdges.length;
+      const removedEdges = instance.edges.length - edges.length;
       return success({
         ...scene,
-        graphNodes,
-        graphEdges,
+        graphs: scene.graphs.map((entry) =>
+          entry.id === instance.id ? { ...entry, nodes, edges } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('graph:removeNode'),
-        description: `删除顶点 ${quote(node.value)}${removedEdges > 0 ? `，同时移除 ${removedEdges} 条关联的边` : ''}，图剩余 ${graphNodes.length} 个顶点。`,
+        operation: operationMeta('graph:removeNode', instance.id),
+        description: `${tag(instance.name)} 删除顶点 ${quote(node.value)}${
+          removedEdges > 0 ? `，同时移除 ${removedEdges} 条关联的边` : ''
+        }，图剩余 ${nodes.length} 个顶点。`,
         callReturn: null,
       });
     }
 
     case 'graph:addEdge': {
-      const from = scene.graphNodes.find((item) => item.id === op.from);
-      const to = scene.graphNodes.find((item) => item.id === op.to);
+      const instance = findGraph(scene, op.target);
+      if (!instance) return fail(notFound('graph'));
+      const from = instance.nodes.find((item) => item.id === op.from);
+      const to = instance.nodes.find((item) => item.id === op.to);
       if (!from || !to) return fail('请选择两个已存在的顶点');
       if (from.id === to.id) return fail('不能连接同一个顶点');
-      if (scene.graphEdges.length >= MAX_GRAPH_EDGES) {
+      if (instance.edges.length >= MAX_GRAPH_EDGES) {
         return fail(`图最多支持 ${MAX_GRAPH_EDGES} 条边`);
       }
-      if (findEdge(scene.graphEdges, from.id, to.id, op.directed)) {
+      if (findEdge(instance.edges, from.id, to.id, op.directed)) {
         return fail('这两个顶点之间已存在相同的边');
       }
-      const edge: GraphEdge = { id: `e${scene.seq}`, from: from.id, to: to.id, directed: op.directed };
-      const graphEdges = [...scene.graphEdges, edge];
+      const edge: GraphEdge = {
+        id: `e${scene.seq}`,
+        from: from.id,
+        to: to.id,
+        directed: op.directed,
+      };
+      const edges = [...instance.edges, edge];
       return success({
         ...scene,
         seq: scene.seq + 1,
-        graphEdges,
-        highlight: { area: 'graph', ids: [edge.id] },
-        operation: operationMeta('graph:addEdge'),
-        description: `添加${op.directed ? '有向' : '无向'}边 ${quote(from.value)} ${op.directed ? '→' : '—'} ${quote(to.value)}，图共有 ${graphEdges.length} 条边。`,
+        graphs: scene.graphs.map((entry) =>
+          entry.id === instance.id ? { ...entry, edges } : entry,
+        ),
+        highlight: highlightOf('graph', instance.id, [edge.id]),
+        operation: operationMeta('graph:addEdge', instance.id),
+        description: `${tag(instance.name)} 添加${op.directed ? '有向' : '无向'}边 ${quote(from.value)} ${
+          op.directed ? '→' : '—'
+        } ${quote(to.value)}，图共有 ${edges.length} 条边。`,
         callReturn: null,
       });
     }
 
     case 'graph:removeEdge': {
-      const edge = scene.graphEdges.find((item) => item.id === op.edgeId);
+      const instance = findGraph(scene, op.target);
+      if (!instance) return fail(notFound('graph'));
+      const edge = instance.edges.find((item) => item.id === op.edgeId);
       if (!edge) return fail('找不到指定的边');
-      const values = new Map(scene.graphNodes.map((node) => [node.id, node.value]));
-      const graphEdges = scene.graphEdges.filter((item) => item.id !== edge.id);
+      const values = new Map(instance.nodes.map((node) => [node.id, node.value]));
+      const edges = instance.edges.filter((item) => item.id !== edge.id);
       return success({
         ...scene,
-        graphEdges,
+        graphs: scene.graphs.map((entry) =>
+          entry.id === instance.id ? { ...entry, edges } : entry,
+        ),
         highlight: null,
-        operation: operationMeta('graph:removeEdge'),
-        description: `删除${edge.directed ? '有向' : '无向'}边 ${quote(values.get(edge.from) ?? '?')} ${edge.directed ? '→' : '—'} ${quote(values.get(edge.to) ?? '?')}，图剩余 ${graphEdges.length} 条边。`,
+        operation: operationMeta('graph:removeEdge', instance.id),
+        description: `${tag(instance.name)} 删除${edge.directed ? '有向' : '无向'}边 ${quote(
+          values.get(edge.from) ?? '?',
+        )} ${edge.directed ? '→' : '—'} ${quote(values.get(edge.to) ?? '?')}，图剩余 ${
+          edges.length
+        } 条边。`,
         callReturn: null,
       });
     }
+
+    /* ------------------------------ 调用栈与递归 ------------------------------ */
 
     case 'call:call': {
       const fn = op.fn.trim();
@@ -1150,7 +1478,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         ...scene,
         seq: scene.seq + 1,
         callStack,
-        highlight: { area: 'call', ids: [frame.id], note: '新的调用帧' },
+        highlight: { area: 'call', instanceId: null, ids: [frame.id], note: '新的调用帧' },
         operation: operationMeta('call:call'),
         description: `调用函数 ${formatCall(frame)}，新的调用帧压入栈顶，当前深度 ${callStack.length}。`,
         callReturn: null,
@@ -1179,7 +1507,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         ...scene,
         callStack,
         highlight: parent
-          ? { area: 'call', ids: [parent.id], note: '返回后继续执行' }
+          ? { area: 'call', instanceId: null, ids: [parent.id], note: '返回后继续执行' }
           : null,
         operation: operationMeta('call:return'),
         description: `${outcome}${destination}。当前调用深度 ${callStack.length}。`,
@@ -1230,7 +1558,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         returnLog: [],
         heap,
         callStack: [frame],
-        highlight: { area: 'call', ids: [frame.id], note: '第 1 次调用入栈' },
+        highlight: { area: 'call', instanceId: null, ids: [frame.id], note: '第 1 次调用入栈' },
         operation: operationMeta('recursion:start'),
         description: `开始递归：第 1 次调用 ${plan.fn}() 入栈（深度 1），参数 ${Object.entries(
           frame.vars ?? {},
@@ -1280,7 +1608,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
             ...scene,
             callStack: frames,
             heap,
-            highlight: { area: 'call', ids: [current.id], note: `${varName} = ${next}` },
+            highlight: { area: 'call', instanceId: null, ids: [current.id], note: `${varName} = ${next}` },
             operation: operationMeta('recursion:step'),
             description: `${frameName(current)}：${varName} = ${next}（第 ${
               next - loop.from + 1
@@ -1304,7 +1632,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
           ...scene,
           callStack: frames,
           heap,
-          highlight: { area: 'call', ids: [current.id], note: '循环结束' },
+          highlight: { area: 'call', instanceId: null, ids: [current.id], note: '循环结束' },
           operation: operationMeta('recursion:step'),
           description: `${frameName(current)}：${varName} 走完 ${loop.from} → ${
             loop.to - 1
@@ -1334,7 +1662,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
           ...scene,
           callStack: frames,
           heap,
-          highlight: { area: 'call', ids: [current.id], note: item.label },
+          highlight: { area: 'call', instanceId: null, ids: [current.id], note: item.label },
           operation: operationMeta('recursion:step'),
           description: `${frameName(current)} · ${item.label} 第 ${lineIndex + 1} 行「${source}」→ ${detail}。${
             blockDone ? '这块执行完。' : ''
@@ -1377,7 +1705,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
           callCount: ordinal,
           callStack: frames,
           heap,
-          highlight: { area: 'call', ids: [child.id], note: `第 ${ordinal} 次调用入栈` },
+          highlight: { area: 'call', instanceId: null, ids: [child.id], note: `第 ${ordinal} 次调用入栈` },
           operation: operationMeta('recursion:step'),
           description: `${frameName(current)}执行 ${item.label}：第 ${ordinal} 次调用入栈（深度 ${
             child.depth
@@ -1407,7 +1735,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
           ...scene,
           callStack: frames,
           heap,
-          highlight: { area: 'call', ids: [current.id], note: item.label },
+          highlight: { area: 'call', instanceId: null, ids: [current.id], note: item.label },
           operation: operationMeta('recursion:step'),
           description: `${frameName(current)}：${item.label} 的范围 ${from} < ${to} 不成立，整个循环跳过。${hintOf(
             plan,
@@ -1432,7 +1760,7 @@ export function applyOperation(scene: Scene, op: Operation): OperationResult {
         ...scene,
         callStack: frames,
         heap,
-        highlight: { area: 'call', ids: [current.id], note: `${item.varName} = ${from}` },
+        highlight: { area: 'call', instanceId: null, ids: [current.id], note: `${item.varName} = ${from}` },
         operation: operationMeta('recursion:step'),
         description: `${frameName(current)} 进入 ${item.label}：${item.varName} 从 ${from} 到 ${
           to - 1

@@ -32,8 +32,8 @@ describe('内置示例', () => {
     expect(history.frames).toHaveLength(
       DEMO_STEPS.length + 1 + RECURSION_STEPS + DEMO_GRAPH_EDGES.length + 1,
     );
-    expect(history.frames[0]?.scene.array).toEqual([]);
-    expect(history.frames[0]?.scene.tree).toEqual([]);
+    expect(history.frames[0]?.scene.arrays[0]!.items).toEqual([]);
+    expect(history.frames[0]?.scene.trees[0]!.nodes).toEqual([]);
 
     const ids = history.frames.map((frame) => frame.id);
     expect(new Set(ids).size).toBe(ids.length);
@@ -46,18 +46,18 @@ describe('内置示例', () => {
     const history = buildDemoHistory();
     const scene = getCurrentFrame(goToLast(history)).scene;
 
-    expect(scene.array.map((item) => item.value)).toEqual(['4', '9', '3', '8']);
-    expect(scene.arrayCapacity).toBe(6);
-    expect(scene.stack.map((item) => item.value)).toEqual(['A']);
-    expect(scene.queueKind).toBe('circular');
-    expect(scene.queueCapacity).toBe(4);
-    expect(scene.queue.map((item) => item.value)).toEqual(['任务一', '任务二', '任务三']);
-    expect(scene.tree.map((node) => node.value)).toEqual(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'L2']);
+    expect(scene.arrays[0]!.items.map((item) => item.value)).toEqual(['4', '9', '3', '8']);
+    expect(scene.arrays[0]!.capacity).toBe(6);
+    expect(scene.stacks[0]!.items.map((item) => item.value)).toEqual(['A']);
+    expect(scene.queues[0]!.kind).toBe('circular');
+    expect(scene.queues[0]!.capacity).toBe(4);
+    expect(scene.queues[0]!.items.map((item) => item.value)).toEqual(['任务一', '任务二', '任务三']);
+    expect(scene.trees[0]!.nodes.map((node) => node.value)).toEqual(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'L2']);
     expect(scene.callStack).toEqual([]);
     expect(scene.recursionPlan?.fn).toBe('sum');
-    expect(scene.graphNodes.map((node) => node.value)).toEqual(['S', 'A', 'B', 'C']);
-    expect(scene.graphEdges).toHaveLength(DEMO_GRAPH_EDGES.length);
-    expect(scene.graphEdges.filter((edge) => edge.directed)).toHaveLength(3);
+    expect(scene.graphs[0]!.nodes.map((node) => node.value)).toEqual(['S', 'A', 'B', 'C']);
+    expect(scene.graphs[0]!.edges).toHaveLength(DEMO_GRAPH_EDGES.length);
+    expect(scene.graphs[0]!.edges.filter((edge) => edge.directed)).toHaveLength(3);
     expect(scene.description).toContain('示例结束');
   });
 

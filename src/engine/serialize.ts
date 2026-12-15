@@ -1,31 +1,44 @@
 import { OPERATION_LABELS, operationMeta } from './format';
-import { DEFAULT_ARRAY_CAPACITY, DEFAULT_QUEUE_CAPACITY } from './scene';
+import {
+  DEFAULT_ARRAY_CAPACITY,
+  DEFAULT_QUEUE_CAPACITY,
+  INSTANCE_KIND_LABELS,
+  MAX_INSTANCE_NAME_LENGTH,
+  MAX_INSTANCES_PER_KIND,
+} from './scene';
 import type { Primitive, VarKind } from './values';
 import type {
   Area,
+  ArrayInstance,
   CallFrame,
   Frame,
   FrameExec,
   GraphEdge,
+  GraphInstance,
   GraphNode,
   Highlight,
   History,
+  LoopState,
+  MatrixCell,
+  MatrixInstance,
   OperationType,
   PlanItem,
+  QueueInstance,
   QueueKind,
-  LoopState,
   RecursionPlan,
   RuntimeValue,
   Scene,
+  StackInstance,
+  TreeInstance,
   TreeNode,
-  VarDef,
   ValueItem,
+  VarDef,
 } from './types';
 
 export const EXPORT_APP_ID = 'ds-visualizer';
-export const EXPORT_VERSION = 4;
-/** 导入时仍接受旧版本（v1 没有容量、队列类型、树、图；v2 的递归依赖树）。 */
-export const SUPPORTED_VERSIONS: ReadonlySet<number> = new Set([1, 2, 3, EXPORT_VERSION]);
+export const EXPORT_VERSION = 5;
+/** 导入时仍接受旧版本（v1~v4 每种结构只有一个实例，导入时自动包成实例）。 */
+export const SUPPORTED_VERSIONS: ReadonlySet<number> = new Set([1, 2, 3, 4, EXPORT_VERSION]);
 
 const MAX_IMPORT_BYTES = 8 * 1024 * 1024;
 const MAX_FRAMES = 3000;
@@ -284,7 +297,7 @@ function parseCalls(raw: unknown): CallFrame[] | null {
 function parseHighlight(raw: unknown): Highlight | null | undefined {
   if (raw === null) return null;
   if (!isRecord(raw)) return undefined;
-  const { area, ids, note } = raw;
+  const { area, ids, note, instanceId } = raw;
   if (typeof area !== 'string' || !AREAS.has(area)) return undefined;
   if (!Array.isArray(ids) || ids.length > 100) return undefined;
   const parsedIds: string[] = [];
@@ -293,8 +306,10 @@ function parseHighlight(raw: unknown): Highlight | null | undefined {
     parsedIds.push(id);
   }
   if (note !== undefined && !isString(note, MAX_STRING)) return undefined;
+  if (instanceId !== undefined && instanceId !== null && !isString(instanceId, 80)) return undefined;
   const highlight: Highlight = {
     area: area as Area,
+    instanceId: typeof instanceId === 'string' ? instanceId : null,
     ids: parsedIds,
     ...(note !== undefined ? { note } : {}),
   };
@@ -414,44 +429,236 @@ function maxSequenceFromIds(ids: readonly string[]): number {
   return max;
 }
 
-function parseScene(raw: unknown): Scene | null {
-  if (!isRecord(raw)) return null;
-  const {
-    seq,
-    array,
-    stack,
-    queue,
-    callStack,
-    highlight,
-    operation,
-    description,
-    callReturn,
-  } = raw;
-  if (!isPositiveInteger(seq)) return null;
-  if (!isString(description, MAX_DESCRIPTION)) return null;
+function maxInstanceSeqFromIds(ids: readonly string[]): number {
+  let max = 0;
+  for (const id of ids) {
+    const match = /^n(\d+)$/u.exec(id);
+    if (!match) continue;
+    const value = Number(match[1]);
+    if (Number.isFinite(value) && value > max) max = value;
+  }
+  return max;
+}
 
-  const parsedArray = parseValueItems(array, MAX_ITEMS_PER_STRUCTURE);
-  const parsedStack = parseValueItems(stack, MAX_ITEMS_PER_STRUCTURE);
-  const parsedQueue = parseValueItems(queue, MAX_ITEMS_PER_STRUCTURE);
-  const parsedCalls = parseCalls(callStack);
-  const parsedHeap = parseHeap(raw.heap);
-  if (!parsedHeap) return null;
+/* ------------------------------ 实例解析 ------------------------------ */
+
+function parseInstanceBase(raw: unknown): { id: string; name: string } | null {
+  if (!isRecord(raw)) return null;
+  const { id, name } = raw;
+  if (!isString(id, 80) || id.length === 0) return null;
+  if (!isString(name, MAX_INSTANCE_NAME_LENGTH) || name.trim().length === 0) return null;
+  return { id, name };
+}
+
+function parseArrayInstances(raw: unknown): ArrayInstance[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_INSTANCES_PER_KIND) return null;
+  const list: ArrayInstance[] = [];
+  for (const entry of raw) {
+    const base = parseInstanceBase(entry);
+    if (!base || !isRecord(entry)) return null;
+    const items = parseValueItems(entry.items, MAX_ITEMS_PER_STRUCTURE);
+    if (!items) return null;
+    const capacity = parseCount(
+      entry.capacity,
+      Math.max(DEFAULT_ARRAY_CAPACITY, items.length),
+      items.length,
+      MAX_CAPACITY,
+    );
+    if (capacity === null) return null;
+    list.push({ ...base, items, capacity });
+  }
+  return list;
+}
+
+function parseMatrixInstances(raw: unknown): MatrixInstance[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_INSTANCES_PER_KIND) return null;
+  const list: MatrixInstance[] = [];
+  for (const entry of raw) {
+    const base = parseInstanceBase(entry);
+    if (!base || !isRecord(entry)) return null;
+    const rows = parseCount(entry.rows, 0, 0, 12);
+    const cols = parseCount(entry.cols, 0, 0, 12);
+    if (rows === null || cols === null) return null;
+    const cells = parseValueItems(entry.cells ?? [], 12 * 12);
+    if (!cells || cells.length !== rows * cols) return null;
+    list.push({
+      ...base,
+      rows,
+      cols,
+      cells: cells.map((cell) => ({ id: cell.id, value: cell.value }) as MatrixCell),
+    });
+  }
+  return list;
+}
+
+function parseStackInstances(raw: unknown): StackInstance[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_INSTANCES_PER_KIND) return null;
+  const list: StackInstance[] = [];
+  for (const entry of raw) {
+    const base = parseInstanceBase(entry);
+    if (!base || !isRecord(entry)) return null;
+    const items = parseValueItems(entry.items, MAX_ITEMS_PER_STRUCTURE);
+    if (!items) return null;
+    list.push({ ...base, items });
+  }
+  return list;
+}
+
+function parseQueueInstances(raw: unknown): QueueInstance[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_INSTANCES_PER_KIND) return null;
+  const list: QueueInstance[] = [];
+  for (const entry of raw) {
+    const base = parseInstanceBase(entry);
+    if (!base || !isRecord(entry)) return null;
+    const items = parseValueItems(entry.items, MAX_ITEMS_PER_STRUCTURE);
+    if (!items) return null;
+    const kindRaw = entry.kind;
+    if (kindRaw !== undefined && (typeof kindRaw !== 'string' || !QUEUE_KINDS.has(kindRaw))) {
+      return null;
+    }
+    const kind = (kindRaw as QueueKind | undefined) ?? 'simple';
+    const capacity = parseCount(
+      entry.capacity,
+      Math.max(DEFAULT_QUEUE_CAPACITY, items.length),
+      items.length,
+      MAX_CAPACITY,
+    );
+    const head = parseCount(entry.head, 0, 0, MAX_CAPACITY);
+    if (capacity === null || head === null) return null;
+    list.push({
+      ...base,
+      items,
+      kind,
+      capacity,
+      head: kind === 'circular' ? head % Math.max(capacity, 1) : 0,
+    });
+  }
+  return list;
+}
+
+function parseTreeInstances(raw: unknown): TreeInstance[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_INSTANCES_PER_KIND) return null;
+  const list: TreeInstance[] = [];
+  for (const entry of raw) {
+    const base = parseInstanceBase(entry);
+    if (!base || !isRecord(entry)) return null;
+    const nodes = parseTree(entry.nodes);
+    if (!nodes) return null;
+    list.push({ ...base, nodes });
+  }
+  return list;
+}
+
+function parseGraphInstances(raw: unknown): GraphInstance[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_INSTANCES_PER_KIND) return null;
+  const list: GraphInstance[] = [];
+  for (const entry of raw) {
+    const base = parseInstanceBase(entry);
+    if (!base || !isRecord(entry)) return null;
+    const nodes = parseGraphNodes(entry.nodes);
+    if (!nodes) return null;
+    const edges = parseGraphEdges(entry.edges, nodes);
+    if (!edges) return null;
+    list.push({ ...base, nodes, edges });
+  }
+  return list;
+}
+
+/** v1~v4：每种结构只有一个实例，字段直接挂在场景上。 */
+function parseLegacyScene(raw: Record<string, unknown>): Scene | null {
+  const arrays = parseArrayInstances([
+    {
+      id: 'n1',
+      name: `${INSTANCE_KIND_LABELS.array} 1`,
+      items: raw.array ?? [],
+      capacity: raw.arrayCapacity,
+    },
+  ]);
   const matrixRows = parseCount(raw.matrixRows, 0, 0, 12);
   const matrixCols = parseCount(raw.matrixCols, 0, 0, 12);
   if (matrixRows === null || matrixCols === null) return null;
-  const matrixRaw = raw.matrix === undefined ? [] : raw.matrix;
-  const parsedMatrix = parseValueItems(matrixRaw, 12 * 12);
-  if (!parsedMatrix || parsedMatrix.length !== matrixRows * matrixCols) return null;
+  const matrixCells = parseValueItems(raw.matrix === undefined ? [] : raw.matrix, 12 * 12);
+  if (!matrixCells || matrixCells.length !== matrixRows * matrixCols) return null;
+  const matrices: MatrixInstance[] = [
+    {
+      id: 'n2',
+      name: `${INSTANCE_KIND_LABELS.matrix} 1`,
+      rows: matrixRows,
+      cols: matrixCols,
+      cells: matrixCells.map((cell) => ({ id: cell.id, value: cell.value }) as MatrixCell),
+    },
+  ];
+  const stacks = parseStackInstances([
+    { id: 'n3', name: `${INSTANCE_KIND_LABELS.stack} 1`, items: raw.stack ?? [] },
+  ]);
+  const queues = parseQueueInstances([
+    {
+      id: 'n4',
+      name: `${INSTANCE_KIND_LABELS.queue} 1`,
+      items: raw.queue ?? [],
+      kind: raw.queueKind,
+      capacity: raw.queueCapacity,
+      head: raw.queueHead,
+    },
+  ]);
+  const trees = parseTreeInstances([
+    { id: 'n5', name: `${INSTANCE_KIND_LABELS.tree} 1`, nodes: raw.tree },
+  ]);
+  const graphs = parseGraphInstances([
+    {
+      id: 'n6',
+      name: `${INSTANCE_KIND_LABELS.graph} 1`,
+      nodes: raw.graphNodes,
+      edges: raw.graphEdges,
+    },
+  ]);
+  if (!arrays || !stacks || !queues || !trees || !graphs) return null;
+  return {
+    seq: 1,
+    instanceSeq: 7,
+    arrays,
+    matrices,
+    stacks,
+    queues,
+    trees,
+    graphs,
+    callStack: [],
+    heap: {},
+    recursionPlan: null,
+    callCount: 0,
+    returnLog: [],
+    highlight: null,
+    operation: null,
+    description: '',
+    callReturn: null,
+  };
+}
+
+function parseScene(raw: unknown): Scene | null {
+  if (!isRecord(raw)) return null;
+  const { seq, callStack, highlight, operation, description, callReturn } = raw;
+  if (!isPositiveInteger(seq)) return null;
+  if (!isString(description, MAX_DESCRIPTION)) return null;
+
+  const isLegacy = raw.arrays === undefined;
+  const base = isLegacy ? parseLegacyScene(raw) : null;
+  if (isLegacy && !base) return null;
+
+  const arrays = isLegacy ? base!.arrays : parseArrayInstances(raw.arrays);
+  const matrices = isLegacy ? base!.matrices : parseMatrixInstances(raw.matrices);
+  const stacks = isLegacy ? base!.stacks : parseStackInstances(raw.stacks);
+  const queues = isLegacy ? base!.queues : parseQueueInstances(raw.queues);
+  const trees = isLegacy ? base!.trees : parseTreeInstances(raw.trees);
+  const graphs = isLegacy ? base!.graphs : parseGraphInstances(raw.graphs);
+  if (!arrays || !matrices || !stacks || !queues || !trees || !graphs) return null;
+
+  const parsedCalls = parseCalls(callStack);
+  const parsedHeap = parseHeap(raw.heap);
+  if (!parsedHeap || !parsedCalls) return null;
   const parsedHighlight = parseHighlight(highlight);
   const parsedReturn = parseCallReturn(callReturn);
-  if (!parsedArray || !parsedStack || !parsedQueue || !parsedCalls) return null;
   if (parsedHighlight === undefined || parsedReturn === undefined) return null;
 
-  const tree = parseTree(raw.tree);
-  const graphNodes = parseGraphNodes(raw.graphNodes);
-  if (!tree || !graphNodes) return null;
-  const graphEdges = parseGraphEdges(raw.graphEdges, graphNodes);
-  if (!graphEdges) return null;
   const recursionPlan = parseRecursionPlan(raw.recursionPlan);
   if (recursionPlan === undefined) return null;
   const returnLog = parseReturnLog(raw.returnLog);
@@ -464,64 +671,55 @@ function parseScene(raw: unknown): Scene | null {
   );
   if (callCount === null) return null;
 
-  const queueKindRaw = raw.queueKind;
-  if (queueKindRaw !== undefined && (typeof queueKindRaw !== 'string' || !QUEUE_KINDS.has(queueKindRaw))) {
-    return null;
-  }
-  const queueKind = (queueKindRaw as QueueKind | undefined) ?? 'simple';
-
-  const arrayCapacity = parseCount(
-    raw.arrayCapacity,
-    Math.max(DEFAULT_ARRAY_CAPACITY, parsedArray.length),
-    parsedArray.length,
-    MAX_CAPACITY,
-  );
-  const queueCapacity = parseCount(
-    raw.queueCapacity,
-    Math.max(DEFAULT_QUEUE_CAPACITY, parsedQueue.length),
-    parsedQueue.length,
-    MAX_CAPACITY,
-  );
-  const queueHead = parseCount(raw.queueHead, 0, 0, MAX_CAPACITY);
-  if (arrayCapacity === null || queueCapacity === null || queueHead === null) return null;
-
   let parsedOperation: Scene['operation'] = null;
   if (operation !== null) {
     if (!isRecord(operation)) return null;
     const type = operation.type;
     if (typeof type !== 'string' || !OPERATION_TYPES.has(type)) return null;
-    parsedOperation = operationMeta(type as OperationType);
+    const target = operation.target;
+    if (target !== undefined && target !== null && !isString(target, 80)) return null;
+    parsedOperation = operationMeta(type as OperationType, typeof target === 'string' ? target : null);
   }
 
-  const allIds = [
-    ...parsedArray.map((item) => item.id),
-    ...parsedStack.map((item) => item.id),
-    ...parsedQueue.map((item) => item.id),
-    ...tree.map((node) => node.id),
-    ...graphNodes.map((node) => node.id),
-    ...graphEdges.map((edge) => edge.id),
-    ...parsedCalls.map((frame) => frame.id),
-    ...parsedMatrix.map((cell) => cell.id),
+  const instanceIds = [
+    ...arrays.map((item) => item.id),
+    ...matrices.map((item) => item.id),
+    ...stacks.map((item) => item.id),
+    ...queues.map((item) => item.id),
+    ...trees.map((item) => item.id),
+    ...graphs.map((item) => item.id),
   ];
+  const elementIds = [
+    ...arrays.flatMap((item) => item.items.map((entry) => entry.id)),
+    ...stacks.flatMap((item) => item.items.map((entry) => entry.id)),
+    ...queues.flatMap((item) => item.items.map((entry) => entry.id)),
+    ...trees.flatMap((item) => item.nodes.map((node) => node.id)),
+    ...graphs.flatMap((item) => [
+      ...item.nodes.map((node) => node.id),
+      ...item.edges.map((edge) => edge.id),
+    ]),
+    ...parsedCalls.map((frame) => frame.id),
+    ...matrices.flatMap((item) => item.cells.map((cell) => cell.id)),
+  ];
+  const allIds = [...instanceIds, ...elementIds];
   if (new Set(allIds).size !== allIds.length) return null;
 
-  const normalizedSeq = Math.max(seq, maxSequenceFromIds(allIds) + 1);
+  const normalizedSeq = Math.max(seq, maxSequenceFromIds(elementIds) + 1);
+  const rawInstanceSeq = parseCount(raw.instanceSeq, instanceIds.length + 1, 1, 100000);
+  const instanceSeq =
+    rawInstanceSeq === null
+      ? maxInstanceSeqFromIds(instanceIds) + 1
+      : Math.max(rawInstanceSeq, maxInstanceSeqFromIds(instanceIds) + 1);
 
   return {
     seq: normalizedSeq,
-    array: parsedArray,
-    arrayCapacity,
-    matrixRows,
-    matrixCols,
-    matrix: parsedMatrix.map((cell) => ({ id: cell.id, value: cell.value })),
-    stack: parsedStack,
-    queue: parsedQueue,
-    queueKind,
-    queueCapacity,
-    queueHead: queueKind === 'circular' ? queueHead % Math.max(queueCapacity, 1) : 0,
-    tree,
-    graphNodes,
-    graphEdges,
+    instanceSeq,
+    arrays,
+    matrices,
+    stacks,
+    queues,
+    trees,
+    graphs,
     callStack: parsedCalls,
     heap: parsedHeap,
     recursionPlan,

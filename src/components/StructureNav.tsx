@@ -30,13 +30,23 @@ export function StructureNav() {
   const scene = useCurrentScene();
 
   const counts: Record<StructureId, number> = {
-    array: scene.array.length,
-    matrix: scene.matrix.length,
-    stack: scene.stack.length,
-    queue: scene.queue.length,
-    tree: scene.tree.length,
-    graph: scene.graphNodes.length,
+    array: scene.arrays.length,
+    matrix: scene.matrices.length,
+    stack: scene.stacks.length,
+    queue: scene.queues.length,
+    tree: scene.trees.length,
+    graph: scene.graphs.length,
     recursion: scene.callStack.length,
+  };
+
+  const tips: Record<StructureId, string> = {
+    array: `只看${STRUCTURE_LABELS.array}（共 ${counts.array} 个实例）`,
+    matrix: `只看${STRUCTURE_LABELS.matrix}（共 ${counts.matrix} 个实例）`,
+    stack: `只看${STRUCTURE_LABELS.stack}（共 ${counts.stack} 个实例）`,
+    queue: `只看${STRUCTURE_LABELS.queue}（共 ${counts.queue} 个实例）`,
+    tree: `只看${STRUCTURE_LABELS.tree}（共 ${counts.tree} 个实例）`,
+    graph: `只看${STRUCTURE_LABELS.graph}（共 ${counts.graph} 个实例）`,
+    recursion: `只看${STRUCTURE_LABELS.recursion}（调用栈深度 ${counts.recursion}）`,
   };
 
   return (
@@ -52,7 +62,7 @@ export function StructureNav() {
               aria-selected={active}
               className={`structure-tab ${TONES[id]}${active ? ' is-active' : ''}`}
               onClick={() => setStructure(id)}
-              title={`只看${STRUCTURE_LABELS[id]}`}
+              title={tips[id]}
             >
               <span className="structure-dot" aria-hidden="true" />
               <span className="structure-name">{STRUCTURE_LABELS[id]}</span>

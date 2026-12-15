@@ -11,11 +11,12 @@ import {
   resolvePoints,
 } from '../engine/graph';
 import type { GraphPoint } from '../engine/graph';
+import type { GraphInstance } from '../engine/types';
 import { usePositionMemory } from '../hooks/usePositionMemory';
 import { useAppStore } from '../store/useAppStore';
 import { useRenderList } from '../hooks/useRenderList';
 import { elementPhase, fxClass } from './panelTypes';
-import type { PanelProps } from './panelTypes';
+import type { InstancePanelProps } from './panelTypes';
 import { EmptyState, VizCard } from './VizCard';
 
 const NODE_PAD = 30;
@@ -51,29 +52,34 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
-export function GraphPanel({ scene, diff, phase, holdMs }: PanelProps) {
+export function GraphPanel({
+  instance,
+  diff,
+  phase,
+  holdMs,
+  highlightIds,
+}: InstancePanelProps<GraphInstance>) {
   const execute = useAppStore((state) => state.execute);
   const directed = useAppStore((state) => state.directed);
   const setDirected = useAppStore((state) => state.setDirected);
-  const nodeEntries = useRenderList(scene.graphNodes, holdMs);
-  const edgeEntries = useRenderList(scene.graphEdges, holdMs);
+  const nodes = instance.nodes;
+  const edges = instance.edges;
+  const nodeEntries = useRenderList(nodes, holdMs);
+  const edgeEntries = useRenderList(edges, holdMs);
   const [manual, setManual] = useState<PositionMap>(loadPositions);
   const [layoutEpoch, setLayoutEpoch] = useState(0);
   // 每个顶点记住自己占的格子：删掉别的顶点时剩下的不会重新排位、也就不会叠在一起
   const cellsRef = useRef<Map<string, number>>(new Map());
   const cells = useMemo(() => {
-    const currentIds = new Set(scene.graphNodes.map((node) => node.id));
+    const currentIds = new Set(nodes.map((node) => node.id));
     const reserved = Object.entries(manual)
       .filter(([id]) => currentIds.has(id))
       .map(([, point]) => point);
-    const next = assignCells(scene.graphNodes, cellsRef.current, reserved);
+    const next = assignCells(nodes, cellsRef.current, reserved);
     cellsRef.current = next;
     return next;
-  }, [scene.graphNodes, manual, layoutEpoch]);
-  const layout = useMemo(
-    () => layoutFromCells(cells, scene.graphNodes),
-    [cells, scene.graphNodes],
-  );
+  }, [nodes, manual, layoutEpoch]);
+  const layout = useMemo(() => layoutFromCells(cells, nodes), [cells, nodes]);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [linkMode, setLinkMode] = useState(false);
   const [pendingFrom, setPendingFrom] = useState<string | null>(null);
@@ -84,10 +90,10 @@ export function GraphPanel({ scene, diff, phase, holdMs }: PanelProps) {
 
   // 顶点被删除后，清掉已经不存在的起点
   useEffect(() => {
-    if (pendingFrom && !scene.graphNodes.some((node) => node.id === pendingFrom)) {
+    if (pendingFrom && !nodes.some((node) => node.id === pendingFrom)) {
       setPendingFrom(null);
     }
-  }, [scene.graphNodes, pendingFrom]);
+  }, [nodes, pendingFrom]);
 
   // 拖动后的位置单独保存，不做进历史帧；换设备或刷新后仍然有效
   useEffect(() => {
@@ -106,10 +112,10 @@ export function GraphPanel({ scene, diff, phase, holdMs }: PanelProps) {
     .map((entry) => entry.item.id);
   // 最终坐标：保证没有两个顶点叠在同一点（拖动中的那个保持跟手）
   const resolved = useMemo(
-    () => resolvePoints(scene.graphNodes, manual, layout.positions, draggingId),
-    [scene.graphNodes, manual, layout.positions, draggingId],
+    () => resolvePoints(nodes, manual, layout.positions, draggingId),
+    [nodes, manual, layout.positions, draggingId],
   );
-  const points = usePositionMemory(scene.graphNodes, exitingNodeIds, () => resolved);
+  const points = usePositionMemory(nodes, exitingNodeIds, () => resolved);
 
   // 画布至少要装下所有顶点（包括拖到网格外面的那些），否则会被裁掉
   const canvas = useMemo(() => {
@@ -183,7 +189,7 @@ export function GraphPanel({ scene, diff, phase, holdMs }: PanelProps) {
   const dropGuard = (id: string) => {
     const own = manual[id];
     if (!own) return;
-    const hit = scene.graphNodes.some((node) => {
+    const hit = nodes.some((node) => {
       if (node.id === id) return false;
       const point = resolved.get(node.id);
       return point ? pointsTooClose(point, own) : false;
@@ -206,43 +212,51 @@ export function GraphPanel({ scene, diff, phase, holdMs }: PanelProps) {
       setPendingFrom(null);
       return;
     }
-    execute({ type: 'graph:addEdge', from: pendingFrom, to: id, directed });
+    execute({
+      type: 'graph:addEdge',
+      target: instance.id,
+      from: pendingFrom,
+      to: id,
+      directed,
+    });
     setPendingFrom(null);
   };
 
   const pendingValue = pendingFrom
-    ? (scene.graphNodes.find((node) => node.id === pendingFrom)?.value ?? '')
+    ? (nodes.find((node) => node.id === pendingFrom)?.value ?? '')
     : '';
 
   const resetLayout = () => {
-    // 清掉手动位置，同时让所有顶点按顺序重新排一遍，顺手把删掉的空位收拢
-    cellsRef.current = new Map();
-    setManual({});
+    // 只清掉本实例的手动位置，同时让它的顶点按顺序重新排一遍，顺手把删掉的空位收拢
+    const ownIds = new Set(nodes.map((node) => node.id));
+    const nextCells = new Map(cellsRef.current);
+    for (const id of ownIds) nextCells.delete(id);
+    cellsRef.current = nextCells;
+    setManual((previous) => {
+      const next = { ...previous };
+      for (const id of ownIds) delete next[id];
+      return next;
+    });
     setLayoutEpoch((epoch) => epoch + 1);
-    try {
-      window.localStorage.removeItem(POSITIONS_KEY);
-    } catch {
-      // 忽略
-    }
   };
 
-  const addedNodes = new Set(diff.graph.nodesAdded);
-  const addedEdges = new Set(diff.graph.edgesAdded);
-  const highlightIds = new Set(scene.highlight?.area === 'graph' ? scene.highlight.ids : []);
-  const isEmpty = scene.graphNodes.length === 0 && nodeEntries.length === 0;
-  const hasManual = Object.keys(manual).length > 0;
+  const addedNodes = new Set(diff?.graph.nodesAdded ?? []);
+  const addedEdges = new Set(diff?.graph.edgesAdded ?? []);
+  const highlighted = new Set(highlightIds);
+  const isEmpty = nodes.length === 0 && nodeEntries.length === 0;
+  const hasManual = nodes.some((node) => manual[node.id] !== undefined);
 
   return (
     <VizCard
       tone="graph"
-      title="图"
-      badge={`${scene.graphNodes.length} 个顶点 · ${scene.graphEdges.length} 条边`}
+      title={instance.name}
+      badge={`${nodes.length} 个顶点 · ${edges.length} 条边`}
       hint="按住顶点拖动位置 · 边会自动跟随 · 有向边带箭头"
     >
       <div className="viz-body">
         {isEmpty ? (
           <EmptyState
-            title="图还是空的"
+            title={`${instance.name} 还是空的`}
             hint="先在右侧「添加顶点」，再连接两个顶点「添加边」。"
           />
         ) : (
@@ -309,7 +323,7 @@ export function GraphPanel({ scene, diff, phase, holdMs }: PanelProps) {
                 height={canvas.height}
                 viewBox={`0 0 ${canvas.width} ${canvas.height}`}
                 role="img"
-                aria-label={`图，${scene.graphNodes.length} 个顶点，${scene.graphEdges.length} 条边`}
+                aria-label={`${instance.name}，${nodes.length} 个顶点，${edges.length} 条边`}
               >
                 {edgeEntries.map((entry) => {
                   const edge = entry.item;
@@ -371,7 +385,7 @@ export function GraphPanel({ scene, diff, phase, holdMs }: PanelProps) {
                   const state = elementPhase(phase, node.id);
                   const classes = ['graph-node'];
                   if (!entry.exiting && addedNodes.has(node.id)) classes.push('is-added');
-                  if (!entry.exiting && highlightIds.has(node.id)) classes.push('is-highlighted');
+                  if (!entry.exiting && highlighted.has(node.id)) classes.push('is-highlighted');
                   if (state.hidden) classes.push('is-hidden');
                   if (state.lane > 0) classes.push(`is-lifted-${state.lane}`);
                   if (state.focused) classes.push('is-focus');

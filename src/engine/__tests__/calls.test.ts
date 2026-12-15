@@ -1,19 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { applyOperation } from '../operations';
 import { createEmptyScene } from '../scene';
-import type { Operation, RecursionPlan, Scene } from '../types';
-
-function mustApply(scene: Scene, op: Operation): Scene {
-  const result = applyOperation(scene, op);
-  if (!result.ok) throw new Error(result.error);
-  return result.scene;
-}
-
-function expectFailure(scene: Scene, op: Operation, fragment: string): void {
-  const result = applyOperation(scene, op);
-  expect(result.ok).toBe(false);
-  if (!result.ok) expect(result.error).toContain(fragment);
-}
+import type { RecursionPlan, Scene } from '../types';
+import { expectFailure, mustApply } from './helpers';
 
 const PLAN: RecursionPlan = {
   fn: 'sum',
@@ -172,9 +160,9 @@ describe('注释步骤', () => {
   it('注释不改变任何数据结构', () => {
     const base = mustApply(createEmptyScene(), { type: 'array:set', values: '1, 2' });
     const note = mustApply(base, { type: 'note', text: '准备开始处理' });
-    expect(note.array).toBe(base.array);
-    expect(note.stack).toBe(base.stack);
-    expect(note.queue).toBe(base.queue);
+    expect(note.arrays[0]!.items).toBe(base.arrays[0]!.items);
+    expect(note.stacks[0]!.items).toBe(base.stacks[0]!.items);
+    expect(note.queues[0]!.items).toBe(base.queues[0]!.items);
     expect(note.callStack).toBe(base.callStack);
     expect(note.seq).toBe(base.seq);
     expect(note.operation?.type).toBe('note');

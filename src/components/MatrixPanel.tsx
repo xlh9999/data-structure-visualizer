@@ -1,9 +1,10 @@
 import { matrixAddress } from '../engine/operations';
 import { fitSvgLabel } from '../engine/format';
+import type { MatrixInstance } from '../engine/types';
 import { usePositionMemory } from '../hooks/usePositionMemory';
 import { useRenderList } from '../hooks/useRenderList';
 import { elementPhase, fxClass } from './panelTypes';
-import type { PanelProps } from './panelTypes';
+import type { InstancePanelProps } from './panelTypes';
 import { EmptyState, VizCard } from './VizCard';
 
 const CELL_W = 58;
@@ -18,13 +19,19 @@ interface CellPoint {
   readonly y: number;
 }
 
-export function MatrixPanel({ scene, diff, phase, holdMs }: PanelProps) {
-  const cols = Math.max(scene.matrixCols, 1);
-  const rows = scene.matrixRows;
-  const entries = useRenderList(scene.matrix, holdMs);
+export function MatrixPanel({
+  instance,
+  diff,
+  phase,
+  holdMs,
+  highlightIds,
+}: InstancePanelProps<MatrixInstance>) {
+  const cols = Math.max(instance.cols, 1);
+  const rows = instance.rows;
+  const entries = useRenderList(instance.cells, holdMs);
 
   const exitingIds = entries.filter((entry) => entry.exiting).map((entry) => entry.item.id);
-  const positions = usePositionMemory(scene.matrix, exitingIds, (items) => {
+  const positions = usePositionMemory(instance.cells, exitingIds, (items) => {
     const map = new Map<string, CellPoint>();
     items.forEach((cell, index) => {
       const row = Math.floor(index / cols);
@@ -39,22 +46,22 @@ export function MatrixPanel({ scene, diff, phase, holdMs }: PanelProps) {
 
   const width = PAD * 2 + LEFT + cols * CELL_W + Math.max(cols - 1, 0) * GAP;
   const height = PAD * 2 + TOP + Math.max(rows, 1) * CELL_H + Math.max(rows - 1, 0) * GAP;
-  const added = new Set(diff.matrix.added);
-  const changed = new Set(diff.matrix.changed);
-  const highlightIds = new Set(scene.highlight?.area === 'matrix' ? scene.highlight.ids : []);
+  const added = new Set(diff?.list.added ?? []);
+  const changed = new Set(diff?.list.changed ?? []);
+  const highlighted = new Set(highlightIds);
   const isEmpty = rows === 0 && entries.length === 0;
 
   return (
     <VizCard
       tone="matrix"
-      title="二维数组"
-      badge={rows === 0 ? '0 行 × 0 列' : `${rows} 行 × ${cols} 列 · ${scene.matrix.length} 格`}
+      title={instance.name}
+      badge={rows === 0 ? '0 行 × 0 列' : `${rows} 行 × ${cols} 列 · ${instance.cells.length} 格`}
       hint={`按行存储：a[i][j] 的地址 = 1000 + (i × ${cols} + j) × 4`}
     >
       <div className="viz-body">
         {isEmpty ? (
           <EmptyState
-            title="还没有二维数组"
+            title={`${instance.name} 还没有内容`}
             hint="在右侧填好行数、列数和初始值，点击「设置二维数组」。"
           />
         ) : (
@@ -65,7 +72,7 @@ export function MatrixPanel({ scene, diff, phase, holdMs }: PanelProps) {
               height={height}
               viewBox={`0 0 ${width} ${height}`}
               role="img"
-              aria-label={`二维数组，${rows} 行 ${cols} 列`}
+              aria-label={`${instance.name}，${rows} 行 ${cols} 列`}
             >
               {/* 列下标 */}
               {Array.from({ length: cols }, (_, col) => (
@@ -107,7 +114,7 @@ export function MatrixPanel({ scene, diff, phase, holdMs }: PanelProps) {
                 const classes = ['cell'];
                 if (!entry.exiting && added.has(cell.id)) classes.push('is-added');
                 if (!entry.exiting && changed.has(cell.id)) classes.push('is-changed');
-                if (!entry.exiting && highlightIds.has(cell.id)) classes.push('is-highlighted');
+                if (!entry.exiting && highlighted.has(cell.id)) classes.push('is-highlighted');
                 if (state.hidden) classes.push('is-hidden');
                 if (state.lane > 0) classes.push(`is-lifted-${state.lane}`);
                 if (state.focused) classes.push('is-focus');

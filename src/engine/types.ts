@@ -11,6 +11,50 @@ export type Area = 'array' | 'matrix' | 'stack' | 'queue' | 'tree' | 'graph' | '
 
 export type QueueKind = 'simple' | 'deque' | 'circular';
 
+/** 可以创建多个实例的结构类型。调用栈只有一条，不属于此类。 */
+export type InstanceKind = 'array' | 'matrix' | 'stack' | 'queue' | 'tree' | 'graph';
+
+/** 每个实例共有的字段：稳定 id + 用户可改的名字。 */
+interface InstanceBase {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface ArrayInstance extends InstanceBase {
+  readonly items: readonly ValueItem[];
+  /** 数组容量：数组满之前可以继续在末尾追加。 */
+  readonly capacity: number;
+}
+
+export interface MatrixInstance extends InstanceBase {
+  readonly rows: number;
+  readonly cols: number;
+  /** 按行优先排列，下标 = 行 × 列数 + 列。 */
+  readonly cells: readonly MatrixCell[];
+}
+
+export interface StackInstance extends InstanceBase {
+  readonly items: readonly ValueItem[];
+}
+
+export interface QueueInstance extends InstanceBase {
+  /** 队列元素，按逻辑顺序（队首在前）。 */
+  readonly items: readonly ValueItem[];
+  readonly kind: QueueKind;
+  /** 循环队列的槽位数量。 */
+  readonly capacity: number;
+  /** 循环队列中队首元素所在的物理槽位。 */
+  readonly head: number;
+}
+
+export interface TreeInstance extends InstanceBase {
+  readonly nodes: readonly TreeNode[];
+}
+
+export interface GraphInstance extends InstanceBase {
+  readonly nodes: readonly GraphNode[];
+  readonly edges: readonly GraphEdge[];
+}
 
 /** 变量在栈帧里的存储形式：基本类型存值，列表存一个指向堆的引用。 */
 export type RuntimeValue = Primitive | { readonly ref: string };
@@ -138,56 +182,100 @@ export interface GraphEdge {
 
 export interface Highlight {
   readonly area: Area;
+  /** 高亮属于哪个实例；调用栈为 null。 */
+  readonly instanceId: string | null;
   readonly ids: readonly string[];
   readonly note?: string;
 }
 
 export type Operation =
-  | { readonly type: 'array:set'; readonly values: string; readonly capacity?: number }
-  | { readonly type: 'array:capacity'; readonly capacity: number }
-  | { readonly type: 'array:append'; readonly value: string }
-  | { readonly type: 'array:insert'; readonly index: number; readonly value: string }
-  | { readonly type: 'array:delete'; readonly index: number }
-  | { readonly type: 'array:update'; readonly index: number; readonly value: string }
-  | { readonly type: 'array:swap'; readonly i: number; readonly j: number }
-  | { readonly type: 'matrix:set'; readonly rows: number; readonly cols: number; readonly values: string }
+  | { readonly type: 'instance:add'; readonly kind: InstanceKind; readonly name?: string }
+  | { readonly type: 'instance:remove'; readonly kind: InstanceKind; readonly id: string }
+  | {
+      readonly type: 'instance:rename';
+      readonly kind: InstanceKind;
+      readonly id: string;
+      readonly name: string;
+    }
+  | {
+      readonly type: 'array:set';
+      readonly target: string;
+      readonly values: string;
+      readonly capacity?: number;
+    }
+  | { readonly type: 'array:capacity'; readonly target: string; readonly capacity: number }
+  | { readonly type: 'array:append'; readonly target: string; readonly value: string }
+  | {
+      readonly type: 'array:insert';
+      readonly target: string;
+      readonly index: number;
+      readonly value: string;
+    }
+  | { readonly type: 'array:delete'; readonly target: string; readonly index: number }
+  | {
+      readonly type: 'array:update';
+      readonly target: string;
+      readonly index: number;
+      readonly value: string;
+    }
+  | { readonly type: 'array:swap'; readonly target: string; readonly i: number; readonly j: number }
+  | {
+      readonly type: 'matrix:set';
+      readonly target: string;
+      readonly rows: number;
+      readonly cols: number;
+      readonly values: string;
+    }
   | {
       readonly type: 'matrix:update';
+      readonly target: string;
       readonly row: number;
       readonly col: number;
       readonly value: string;
     }
-  | { readonly type: 'matrix:insertRow'; readonly row: number }
-  | { readonly type: 'matrix:deleteRow'; readonly row: number }
-  | { readonly type: 'matrix:insertCol'; readonly col: number }
-  | { readonly type: 'matrix:deleteCol'; readonly col: number }
-  | { readonly type: 'stack:push'; readonly value: string }
-  | { readonly type: 'stack:pop' }
-  | { readonly type: 'stack:peek' }
-  | { readonly type: 'queue:configure'; readonly kind: QueueKind; readonly capacity?: number }
-  | { readonly type: 'queue:enqueue'; readonly value: string }
-  | { readonly type: 'queue:dequeue' }
-  | { readonly type: 'queue:pushFront'; readonly value: string }
-  | { readonly type: 'queue:popBack' }
-  | { readonly type: 'tree:set'; readonly values: string }
+  | { readonly type: 'matrix:insertRow'; readonly target: string; readonly row: number }
+  | { readonly type: 'matrix:deleteRow'; readonly target: string; readonly row: number }
+  | { readonly type: 'matrix:insertCol'; readonly target: string; readonly col: number }
+  | { readonly type: 'matrix:deleteCol'; readonly target: string; readonly col: number }
+  | { readonly type: 'stack:push'; readonly target: string; readonly value: string }
+  | { readonly type: 'stack:pop'; readonly target: string }
+  | { readonly type: 'stack:peek'; readonly target: string }
+  | {
+      readonly type: 'queue:configure';
+      readonly target: string;
+      readonly kind: QueueKind;
+      readonly capacity?: number;
+    }
+  | { readonly type: 'queue:enqueue'; readonly target: string; readonly value: string }
+  | { readonly type: 'queue:dequeue'; readonly target: string }
+  | { readonly type: 'queue:pushFront'; readonly target: string; readonly value: string }
+  | { readonly type: 'queue:popBack'; readonly target: string }
+  | { readonly type: 'tree:set'; readonly target: string; readonly values: string }
   | {
       readonly type: 'tree:insert';
+      readonly target: string;
       readonly value: string;
       readonly parentId?: string;
       readonly side?: 'left' | 'right';
     }
-  | { readonly type: 'tree:update'; readonly nodeId: string; readonly value: string }
-  | { readonly type: 'tree:delete'; readonly nodeId: string }
-  | { readonly type: 'graph:addNode'; readonly value: string }
-  | { readonly type: 'graph:addNodes'; readonly values: string }
-  | { readonly type: 'graph:removeNode'; readonly nodeId: string }
+  | {
+      readonly type: 'tree:update';
+      readonly target: string;
+      readonly nodeId: string;
+      readonly value: string;
+    }
+  | { readonly type: 'tree:delete'; readonly target: string; readonly nodeId: string }
+  | { readonly type: 'graph:addNode'; readonly target: string; readonly value: string }
+  | { readonly type: 'graph:addNodes'; readonly target: string; readonly values: string }
+  | { readonly type: 'graph:removeNode'; readonly target: string; readonly nodeId: string }
   | {
       readonly type: 'graph:addEdge';
+      readonly target: string;
       readonly from: string;
       readonly to: string;
       readonly directed: boolean;
     }
-  | { readonly type: 'graph:removeEdge'; readonly edgeId: string }
+  | { readonly type: 'graph:removeEdge'; readonly target: string; readonly edgeId: string }
   | { readonly type: 'call:call'; readonly fn: string; readonly args: readonly string[] }
   | { readonly type: 'call:return'; readonly value: string }
   | { readonly type: 'recursion:define'; readonly plan: RecursionPlan }
@@ -204,6 +292,8 @@ export type OperationType = Operation['type'];
 export interface OperationMeta {
   readonly type: OperationType;
   readonly label: string;
+  /** 本步操作的是哪个实例；与实例无关的操作（调用栈、注释）为 null。 */
+  readonly target: string | null;
 }
 
 export interface ReturnInfo {
@@ -215,24 +305,14 @@ export interface ReturnInfo {
 export interface Scene {
   /** 用于生成稳定元素 id 的自增序列。 */
   readonly seq: number;
-  readonly array: readonly ValueItem[];
-  /** 数组容量：数组满之前可以继续在末尾追加。 */
-  readonly arrayCapacity: number;
-  /** 二维数组的行数与列数；单元格按行优先存放。 */
-  readonly matrixRows: number;
-  readonly matrixCols: number;
-  readonly matrix: readonly MatrixCell[];
-  readonly stack: readonly ValueItem[];
-  /** 队列元素，按逻辑顺序（队首在前）。 */
-  readonly queue: readonly ValueItem[];
-  readonly queueKind: QueueKind;
-  /** 循环队列的槽位数量。 */
-  readonly queueCapacity: number;
-  /** 循环队列中队首元素所在的物理槽位。 */
-  readonly queueHead: number;
-  readonly tree: readonly TreeNode[];
-  readonly graphNodes: readonly GraphNode[];
-  readonly graphEdges: readonly GraphEdge[];
+  /** 下一个实例 id 的自增序列（与元素 id 分开，实例删除后不复用）。 */
+  readonly instanceSeq: number;
+  readonly arrays: readonly ArrayInstance[];
+  readonly matrices: readonly MatrixInstance[];
+  readonly stacks: readonly StackInstance[];
+  readonly queues: readonly QueueInstance[];
+  readonly trees: readonly TreeInstance[];
+  readonly graphs: readonly GraphInstance[];
   readonly callStack: readonly CallFrame[];
   /** 列表变量的存放区：帧里只存引用，真正的数组在这里，体现「传引用」。 */
   readonly heap: Readonly<Record<string, readonly Primitive[]>>;

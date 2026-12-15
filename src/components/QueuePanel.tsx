@@ -1,10 +1,11 @@
 import { fitSvgLabel, QUEUE_KIND_LABELS } from '../engine/format';
 import { queueSlotItems, queueTailSlot } from '../engine/queue';
+import type { QueueInstance } from '../engine/types';
 import { useElementWidth } from '../hooks/useElementWidth';
 import { usePositionMemory } from '../hooks/usePositionMemory';
 import { useRenderList } from '../hooks/useRenderList';
 import { elementPhase, fxClass } from './panelTypes';
-import type { PanelProps } from './panelTypes';
+import type { InstancePanelProps } from './panelTypes';
 import { EmptyState, VizCard } from './VizCard';
 
 const CELL_W = 56;
@@ -63,19 +64,25 @@ function ringLayout(slotCount: number): QueueLayout {
   };
 }
 
-export function QueuePanel({ scene, diff, phase, holdMs }: PanelProps) {
-  const entries = useRenderList(scene.queue, holdMs);
+export function QueuePanel({
+  instance,
+  diff,
+  phase,
+  holdMs,
+  highlightIds,
+}: InstancePanelProps<QueueInstance>) {
+  const entries = useRenderList(instance.items, holdMs);
   const { ref, width } = useElementWidth<HTMLDivElement>();
 
-  const circular = scene.queueKind === 'circular';
+  const circular = instance.kind === 'circular';
   const currentSlots = new Map<string, number>();
-  queueSlotItems(scene).forEach((item, index) => {
+  queueSlotItems(instance).forEach((item, index) => {
     if (item) currentSlots.set(item.id, index);
   });
   const exitingIds = entries
     .filter((entry) => entry.exiting)
     .map((entry) => entry.item.id);
-  const slotMemory = usePositionMemory(scene.queue, exitingIds, () => currentSlots);
+  const slotMemory = usePositionMemory(instance.items, exitingIds, () => currentSlots);
 
   const slotOf = (id: string, fallback: number): number =>
     phase?.slots?.get(id) ?? slotMemory.get(id) ?? fallback;
@@ -84,38 +91,38 @@ export function QueuePanel({ scene, diff, phase, holdMs }: PanelProps) {
     (max, entry) => Math.max(max, slotOf(entry.item.id, entry.index)),
     0,
   );
-  const slotCount = Math.max(circular ? scene.queueCapacity : 0, maxSlot + 1, 1);
+  const slotCount = Math.max(circular ? instance.capacity : 0, maxSlot + 1, 1);
   const layout = circular ? ringLayout(slotCount) : linearLayout(slotCount, width);
 
-  const added = new Set(diff.queue.added);
-  const changed = new Set(diff.queue.changed);
-  const highlightIds = new Set(scene.highlight?.area === 'queue' ? scene.highlight.ids : []);
-  const firstId = scene.queue[0]?.id;
-  const lastId = scene.queue[scene.queue.length - 1]?.id;
-  const single = scene.queue.length === 1;
-  const isEmpty = scene.queue.length === 0 && entries.length === 0;
-  const tailSlot = queueTailSlot(scene);
+  const added = new Set(diff?.list.added ?? []);
+  const changed = new Set(diff?.list.changed ?? []);
+  const highlighted = new Set(highlightIds);
+  const firstId = instance.items[0]?.id;
+  const lastId = instance.items[instance.items.length - 1]?.id;
+  const single = instance.items.length === 1;
+  const isEmpty = instance.items.length === 0 && entries.length === 0;
+  const tailSlot = queueTailSlot(instance);
 
   const badge = circular
-    ? `${scene.queue.length} / ${scene.queueCapacity}`
-    : `${scene.queue.length} 个元素`;
+    ? `${instance.items.length} / ${instance.capacity}`
+    : `${instance.items.length} 个元素`;
   const hint = circular
-    ? `队首在槽位 ${scene.queueHead}，队尾在槽位 ${tailSlot ?? '—'} · 满 ${scene.queueCapacity} 个后需要先出队`
-    : scene.queueKind === 'deque'
+    ? `队首在槽位 ${instance.head}，队尾在槽位 ${tailSlot ?? '—'} · 满 ${instance.capacity} 个后需要先出队`
+    : instance.kind === 'deque'
       ? '双向队列 · 队首队尾都可以入队、出队'
       : '先进先出 · 队首出队，队尾入队';
 
   return (
     <VizCard
       tone="queue"
-      title={`队列 · ${QUEUE_KIND_LABELS[scene.queueKind]}`}
+      title={`${instance.name} · ${QUEUE_KIND_LABELS[instance.kind]}`}
       badge={badge}
       hint={hint}
     >
       <div className="viz-body" ref={ref}>
         {isEmpty ? (
           <EmptyState
-            title="队列是空的"
+            title={`${instance.name} 是空的`}
             hint="输入元素并点击「enqueue 入队」；可以在右侧切换单向 / 双向 / 循环队列。"
           />
         ) : (
@@ -125,7 +132,7 @@ export function QueuePanel({ scene, diff, phase, holdMs }: PanelProps) {
               height={layout.height}
               viewBox={`0 0 ${layout.width} ${layout.height}`}
               role="img"
-              aria-label={`${QUEUE_KIND_LABELS[scene.queueKind]}，共 ${scene.queue.length} 个元素`}
+              aria-label={`${instance.name}，${QUEUE_KIND_LABELS[instance.kind]}，共 ${instance.items.length} 个元素`}
             >
               {circular ? (
                 <>
@@ -146,7 +153,7 @@ export function QueuePanel({ scene, diff, phase, holdMs }: PanelProps) {
                     y={layout.centerY - 6}
                     textAnchor="middle"
                   >
-                    {scene.queue.length} / {scene.queueCapacity}
+                    {instance.items.length} / {instance.capacity}
                   </text>
                   <text
                     className="ring-center-sub"
@@ -154,7 +161,7 @@ export function QueuePanel({ scene, diff, phase, holdMs }: PanelProps) {
                     y={layout.centerY + 12}
                     textAnchor="middle"
                   >
-                    队首 → 槽位 {scene.queueHead}
+                    队首 → 槽位 {instance.head}
                   </text>
                 </>
               ) : (
@@ -193,7 +200,7 @@ export function QueuePanel({ scene, diff, phase, holdMs }: PanelProps) {
                 const classes = ['q-cell'];
                 if (!entry.exiting && added.has(id)) classes.push('is-added');
                 if (!entry.exiting && changed.has(id)) classes.push('is-changed');
-                if (!entry.exiting && highlightIds.has(id)) classes.push('is-highlighted');
+                if (!entry.exiting && highlighted.has(id)) classes.push('is-highlighted');
                 if (state.hidden) classes.push('is-hidden');
                 if (state.lane > 0) classes.push(`is-lifted-${state.lane}`);
                 if (state.focused) classes.push('is-focus');

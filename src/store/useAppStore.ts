@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { buildDemoHistory } from '../engine/demo';
 import type { StructureId } from '../engine/format';
-import { structureOfOperation } from '../engine/format';
+import { structureOfOperation, structureOfType } from '../engine/format';
 import {
   createHistory,
   executeOperation,
@@ -78,7 +78,7 @@ function loadInitialHistory(): History {
 /** 当前帧属于哪种结构；注释等不改变结构的步骤返回 null。 */
 function structureOfFrame(history: History): StructureId | null {
   const operation = getCurrentFrame(history).scene.operation;
-  return operation ? structureOfOperation(operation.type) : null;
+  return operation ? structureOfType(operation.type) : null;
 }
 
 function followStructure(
@@ -109,7 +109,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     const truncated = result.truncated;
     set({
       history: result.history,
-      structure: follow ? (structureOfOperation(op.type) ?? structure) : structure,
+      structure: follow ? (structureOfOperation(op) ?? structure) : structure,
       isPlaying: false,
       notice:
         truncated > 0

@@ -1,8 +1,9 @@
 import { fitSvgLabel } from '../engine/format';
+import type { StackInstance } from '../engine/types';
 import { useElementWidth } from '../hooks/useElementWidth';
 import { useRenderList } from '../hooks/useRenderList';
 import { elementPhase, fxClass } from './panelTypes';
-import type { PanelProps } from './panelTypes';
+import type { InstancePanelProps } from './panelTypes';
 import { EmptyState, VizCard } from './VizCard';
 
 const MAX_VISIBLE = 8;
@@ -11,8 +12,14 @@ const GAP = 7;
 /** 顶部留出空间，让弹出的元素有地方可去。 */
 const HEAD = 62;
 
-export function StackPanel({ scene, diff, phase, holdMs }: PanelProps) {
-  const render = useRenderList(scene.stack, holdMs);
+export function StackPanel({
+  instance,
+  diff,
+  phase,
+  holdMs,
+  highlightIds,
+}: InstancePanelProps<StackInstance>) {
+  const render = useRenderList(instance.items, holdMs);
   const { ref, width } = useElementWidth<HTMLDivElement>();
 
   const ordered = [...render].sort((a, b) => a.index - b.index);
@@ -24,29 +31,32 @@ export function StackPanel({ scene, diff, phase, holdMs }: PanelProps) {
   const baseY = height - 34;
   const cardX = (w - cardW) / 2;
 
-  const added = new Set(diff.stack.added);
-  const changed = new Set(diff.stack.changed);
-  const highlightIds = new Set(scene.highlight?.area === 'stack' ? scene.highlight.ids : []);
-  const currentTopId = scene.stack[scene.stack.length - 1]?.id;
-  const isEmpty = scene.stack.length === 0 && ordered.length === 0;
+  const added = new Set(diff?.list.added ?? []);
+  const changed = new Set(diff?.list.changed ?? []);
+  const highlighted = new Set(highlightIds);
+  const currentTopId = instance.items[instance.items.length - 1]?.id;
+  const isEmpty = instance.items.length === 0 && ordered.length === 0;
 
   return (
     <VizCard
       tone="stack"
-      title="栈"
-      badge={`深度 ${scene.stack.length}`}
+      title={instance.name}
+      badge={`深度 ${instance.items.length}`}
       hint="后进先出 · 栈顶在上方"
     >
       <div className="viz-body" ref={ref}>
         {isEmpty ? (
-          <EmptyState title="栈是空的" hint="输入元素并点击「push 压栈」，新元素会出现在栈顶。" />
+          <EmptyState
+            title={`${instance.name} 是空的`}
+            hint="输入元素并点击「push 压栈」，新元素会出现在栈顶。"
+          />
         ) : (
           <svg
             width={w}
             height={height}
             viewBox={`0 0 ${w} ${height}`}
             role="img"
-            aria-label={`栈，深度 ${scene.stack.length}`}
+            aria-label={`${instance.name}，深度 ${instance.items.length}`}
           >
             {hidden > 0 ? (
               <text className="fold-note" x={12} y={18}>
@@ -74,7 +84,7 @@ export function StackPanel({ scene, diff, phase, holdMs }: PanelProps) {
               const classes = ['stack-cell'];
               if (!entry.exiting && added.has(id)) classes.push('is-added');
               if (!entry.exiting && changed.has(id)) classes.push('is-changed');
-              if (!entry.exiting && highlightIds.has(id)) classes.push('is-highlighted');
+              if (!entry.exiting && highlighted.has(id)) classes.push('is-highlighted');
               if (state.hidden) classes.push('is-hidden');
               if (state.lane > 0) classes.push(`is-lifted-${state.lane}`);
               if (state.focused) classes.push('is-focus');

@@ -1,10 +1,18 @@
-import type { SceneDiff } from './diff';
-import { diffScene } from './diff';
-import { formatCall, frameLabel, quote, QUEUE_KIND_LABELS, structureOfOperation } from './format';
+import type { InstanceDiff, SceneDiff } from './diff';
+import { formatCall, frameLabel, quote, QUEUE_KIND_LABELS } from './format';
 import type { StructureId } from './format';
 import { queueSlotItems } from './queue';
-import type { ListDiff } from './diff';
-import type { CallFrame, Scene } from './types';
+import { INSTANCE_KINDS } from './scene';
+import type {
+  ArrayInstance,
+  CallFrame,
+  GraphInstance,
+  MatrixInstance,
+  QueueInstance,
+  Scene,
+  StackInstance,
+  TreeInstance,
+} from './types';
 
 /**
  * 一个动画阶段：描述「这一刻」元素应该出现在哪里、哪些元素还没出现、哪些被抬出数组。
@@ -27,10 +35,12 @@ export interface AnimPhase {
 
 export interface AnimPlan {
   readonly structure: StructureId | null;
+  /** 动画属于哪个实例；调用栈为 null。 */
+  readonly instanceId: string | null;
   readonly phases: readonly AnimPhase[];
 }
 
-export const EMPTY_PLAN: AnimPlan = { structure: null, phases: [] };
+export const EMPTY_PLAN: AnimPlan = { structure: null, instanceId: null, phases: [] };
 
 function indexMap(items: readonly { readonly id: string }[]): Map<string, number> {
   const map = new Map<string, number>();
@@ -38,9 +48,9 @@ function indexMap(items: readonly { readonly id: string }[]): Map<string, number
   return map;
 }
 
-function slotMap(scene: Scene): Map<string, number> {
+function slotMap(queue: QueueInstance): Map<string, number> {
   const map = new Map<string, number>();
-  queueSlotItems(scene).forEach((item, index) => {
+  queueSlotItems(queue).forEach((item, index) => {
     if (item) map.set(item.id, index);
   });
   return map;
@@ -58,66 +68,77 @@ function withSlots(
 function valueLookup(scenes: readonly Scene[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const scene of scenes) {
-    for (const item of [...scene.array, ...scene.stack, ...scene.queue]) {
-      map.set(item.id, item.value);
+    for (const instance of scene.arrays) {
+      for (const item of instance.items) map.set(item.id, item.value);
     }
-    for (const node of scene.tree) map.set(node.id, node.value);
-    for (const node of scene.graphNodes) map.set(node.id, node.value);
+    for (const instance of scene.stacks) {
+      for (const item of instance.items) map.set(item.id, item.value);
+    }
+    for (const instance of scene.queues) {
+      for (const item of instance.items) map.set(item.id, item.value);
+    }
+    for (const instance of scene.trees) {
+      for (const node of instance.nodes) map.set(node.id, node.value);
+    }
+    for (const instance of scene.graphs) {
+      for (const node of instance.nodes) map.set(node.id, node.value);
+    }
     for (const frame of scene.callStack) map.set(frame.id, formatCall(frame));
   }
   return map;
 }
 
-function listChanged(diff: ListDiff): boolean {
+function listChanged(diff: InstanceDiff): boolean {
   return (
-    diff.added.length > 0 ||
-    diff.removed.length > 0 ||
-    diff.moved.length > 0 ||
-    diff.changed.length > 0
+    diff.list.added.length > 0 ||
+    diff.list.removed.length > 0 ||
+    diff.list.moved.length > 0 ||
+    diff.list.changed.length > 0
   );
 }
 
-function detectStructure(diff: SceneDiff): StructureId | null {
-  if (listChanged(diff.array) || diff.arrayCapacityChanged) return 'array';
-  if (listChanged(diff.matrix) || diff.matrixConfigChanged) return 'matrix';
-  if (listChanged(diff.stack)) return 'stack';
-  if (listChanged(diff.queue) || diff.queueConfigChanged) return 'queue';
-  if (diff.tree.added.length > 0 || diff.tree.removed.length > 0 || diff.tree.changed.length > 0) {
-    return 'tree';
-  }
-  const graph = diff.graph;
-  if (
-    graph.nodesAdded.length > 0 ||
-    graph.nodesRemoved.length > 0 ||
-    graph.nodesChanged.length > 0 ||
-    graph.edgesAdded.length > 0 ||
-    graph.edgesRemoved.length > 0
-  ) {
-    return 'graph';
-  }
-  if (diff.calls.pushed.length > 0 || diff.calls.popped.length > 0 || diff.calls.updated.length > 0) {
-    return 'recursion';
+/** 找出本步真正发生内容变化的实例（新建 / 删除实例不参与元素动画）。 */
+function changedInstance(diff: SceneDiff): InstanceDiff | null {
+  for (const kind of INSTANCE_KINDS) {
+    for (const item of diff.instances.values()) {
+      if (item.kind !== kind) continue;
+      if (item.created || item.deleted) continue;
+      if (
+        listChanged(item) ||
+        item.configChanged ||
+        item.tree.added.length > 0 ||
+        item.tree.removed.length > 0 ||
+        item.tree.changed.length > 0 ||
+        item.graph.nodesAdded.length > 0 ||
+        item.graph.nodesRemoved.length > 0 ||
+        item.graph.nodesChanged.length > 0 ||
+        item.graph.edgesAdded.length > 0 ||
+        item.graph.edgesRemoved.length > 0
+      ) {
+        return item;
+      }
+    }
   }
   return null;
 }
 
 function planArray(
-  previous: Scene,
-  next: Scene,
-  diff: SceneDiff,
+  previous: ArrayInstance,
+  next: ArrayInstance,
+  diff: InstanceDiff,
   values: ReadonlyMap<string, string>,
 ): AnimPhase[] {
-  const d = diff.array;
-  const prevPos = indexMap(previous.array);
-  const nextPos = indexMap(next.array);
+  const d = diff.list;
+  const prevPos = indexMap(previous.items);
+  const nextPos = indexMap(next.items);
   const name = (id: string) => quote(values.get(id) ?? '?');
 
-  if (!listChanged(d)) {
-    if (diff.arrayCapacityChanged) {
+  if (!listChanged(diff)) {
+    if (diff.configChanged) {
       return [
         {
           key: 'capacity',
-          label: `把容量从 ${previous.arrayCapacity} 调整为 ${next.arrayCapacity}`,
+          label: `把容量从 ${previous.capacity} 调整为 ${next.capacity}`,
         },
       ];
     }
@@ -127,11 +148,11 @@ function planArray(
   // 插入 / 末尾追加：先检查容量，再把插入点之后的元素整体右移一格，最后放入新元素
   if (d.added.length === 1 && d.removed.length === 0) {
     const newId = d.added[0]!;
-    const at = nextPos.get(newId) ?? next.array.length - 1;
+    const at = nextPos.get(newId) ?? next.items.length - 1;
     const phases: AnimPhase[] = [
       {
         key: 'check',
-        label: `检查容量：${previous.array.length} / ${next.arrayCapacity}，未满，可以插入`,
+        label: `检查容量：${previous.items.length} / ${next.capacity}，未满，可以插入`,
         slots: prevPos,
         hidden: [newId],
       },
@@ -154,7 +175,7 @@ function planArray(
     }
     phases.push({
       key: 'place',
-      label: `把新元素 ${name(newId)} 放入索引 ${at}，数组长度变为 ${next.array.length}`,
+      label: `把新元素 ${name(newId)} 放入索引 ${at}，数组长度变为 ${next.items.length}`,
       slots: nextPos,
       focus: [newId],
     });
@@ -190,14 +211,19 @@ function planArray(
     }
     phases.push({
       key: 'done',
-      label: `数组长度变为 ${next.array.length} / 容量 ${next.arrayCapacity}`,
+      label: `数组长度变为 ${next.items.length} / 容量 ${next.capacity}`,
       slots: nextPos,
     });
     return phases;
   }
 
   // 交换：两个元素先抬出数组，再移动到对方位置，最后放回
-  if (d.added.length === 0 && d.removed.length === 0 && d.moved.length === 2 && d.changed.length === 0) {
+  if (
+    d.added.length === 0 &&
+    d.removed.length === 0 &&
+    d.moved.length === 2 &&
+    d.changed.length === 0
+  ) {
     const sorted = [...d.movedDetails].sort((a, b) => a.from - b.from);
     const left = sorted[0]!;
     const right = sorted[1]!;
@@ -231,11 +257,11 @@ function planArray(
         key: 'clear',
         label: `移除原有的 ${d.removed.length} 个元素`,
         slots: prevPos,
-        hidden: next.array.map((item) => item.id),
+        hidden: next.items.map((item) => item.id),
       },
       {
         key: 'fill',
-        label: `写入 ${d.added.length} 个新元素，容量 ${next.arrayCapacity}`,
+        label: `写入 ${d.added.length} 个新元素，容量 ${next.capacity}`,
         slots: nextPos,
       },
     ];
@@ -245,8 +271,8 @@ function planArray(
   if (d.changed.length > 0) {
     const id = d.changed[0]!;
     const at = nextPos.get(id) ?? 0;
-    const oldValue = previous.array.find((item) => item.id === id)?.value ?? '';
-    const newValue = next.array.find((item) => item.id === id)?.value ?? '';
+    const oldValue = previous.items.find((item) => item.id === id)?.value ?? '';
+    const newValue = next.items.find((item) => item.id === id)?.value ?? '';
     return [
       {
         key: 'locate',
@@ -267,18 +293,13 @@ function planArray(
   return [];
 }
 
-function planMatrix(
-  _previous: Scene,
-  next: Scene,
-  diff: SceneDiff,
-): AnimPhase[] {
-  const op = next.operation;
-  if (!op || !op.type.startsWith('matrix:')) {
-    if (listChanged(diff.matrix) || diff.matrixConfigChanged) {
+function planMatrix(next: MatrixInstance, diff: InstanceDiff, operation: Scene['operation']): AnimPhase[] {
+  if (!operation || !operation.type.startsWith('matrix:')) {
+    if (listChanged(diff) || diff.configChanged) {
       return [
         {
           key: 'grid',
-          label: `二维数组变为 ${next.matrixRows} 行 × ${next.matrixCols} 列`,
+          label: `二维数组变为 ${next.rows} 行 × ${next.cols} 列`,
         },
       ];
     }
@@ -286,20 +307,17 @@ function planMatrix(
   }
 
   // 说明文字里已经写清楚「第几行/第几列、谁挪动了几格」，直接拿它当前缀
-  const label = next.description.split('；')[0] ?? next.description;
-  const added = diff.matrix.added;
-  const removed = diff.matrix.removed;
-  const changed = diff.matrix.changed;
+  const label = next.name ? `「${next.name}」` : '';
 
-  switch (op.type) {
+  switch (operation.type) {
     case 'matrix:set':
-      return [{ key: 'size', label }];
+      return [{ key: 'size', label: `${label}设为 ${next.rows} 行 × ${next.cols} 列` }];
     case 'matrix:update':
       return [
         {
           key: 'write',
-          label,
-          ...(changed.length > 0 ? { focus: [...changed] } : {}),
+          label: `改写单元格`,
+          ...(diff.list.changed.length > 0 ? { focus: [...diff.list.changed] } : {}),
         },
       ];
     case 'matrix:insertRow':
@@ -307,8 +325,8 @@ function planMatrix(
       return [
         {
           key: 'shift',
-          label,
-          ...(added.length > 0 ? { focus: [...added] } : {}),
+          label: operation.type === 'matrix:insertRow' ? '插入一行，后面的行整体下移' : '插入一列，后面的列整体右移',
+          ...(diff.list.added.length > 0 ? { focus: [...diff.list.added] } : {}),
         },
       ];
     case 'matrix:deleteRow':
@@ -316,8 +334,8 @@ function planMatrix(
       return [
         {
           key: 'shift',
-          label,
-          ...(removed.length > 0 ? { lifted: [...removed] } : {}),
+          label: operation.type === 'matrix:deleteRow' ? '删除一行，后面的行整体上移' : '删除一列，后面的列整体左移',
+          ...(diff.list.removed.length > 0 ? { lifted: [...diff.list.removed] } : {}),
         },
       ];
     default:
@@ -326,32 +344,32 @@ function planMatrix(
 }
 
 function planStack(
-  previous: Scene,
-  next: Scene,
-  diff: SceneDiff,
+  previous: StackInstance,
+  next: StackInstance,
+  diff: InstanceDiff,
   values: ReadonlyMap<string, string>,
 ): AnimPhase[] {
-  const d = diff.stack;
+  const d = diff.list;
   const name = (id: string) => quote(values.get(id) ?? '?');
 
   if (d.added.length === 1 && d.removed.length === 0) {
     const id = d.added[0]!;
     return [
       { key: 'ready', label: `新元素 ${name(id)} 准备入栈`, hidden: [id] },
-      { key: 'push', label: `把 ${name(id)} 压入栈顶，深度 ${next.stack.length}`, focus: [id] },
+      { key: 'push', label: `把 ${name(id)} 压入栈顶，深度 ${next.items.length}`, focus: [id] },
     ];
   }
   if (d.removed.length === 1 && d.added.length === 0) {
     const id = d.removed[0]!;
     return [
       { key: 'pop', label: `弹出栈顶元素 ${name(id)}`, lifted: [id], focus: [id] },
-      { key: 'settle', label: `栈深度变为 ${next.stack.length}`, duration: 420 },
+      { key: 'settle', label: `栈深度变为 ${next.items.length}`, duration: 420 },
     ];
   }
   if (d.changed.length > 0) {
     const id = d.changed[0]!;
-    const oldValue = previous.stack.find((item) => item.id === id)?.value ?? '';
-    const newValue = next.stack.find((item) => item.id === id)?.value ?? '';
+    const oldValue = previous.items.find((item) => item.id === id)?.value ?? '';
+    const newValue = next.items.find((item) => item.id === id)?.value ?? '';
     return [
       {
         key: 'locate',
@@ -366,23 +384,23 @@ function planStack(
 }
 
 function planQueue(
-  previous: Scene,
-  next: Scene,
-  diff: SceneDiff,
+  previous: QueueInstance,
+  next: QueueInstance,
+  diff: InstanceDiff,
   values: ReadonlyMap<string, string>,
 ): AnimPhase[] {
-  const d = diff.queue;
+  const d = diff.list;
   const name = (id: string) => quote(values.get(id) ?? '?');
   const prevSlots = slotMap(previous);
   const nextSlots = slotMap(next);
-  const circular = next.queueKind === 'circular';
+  const circular = next.kind === 'circular';
 
-  if (diff.queueConfigChanged) {
-    const label = QUEUE_KIND_LABELS[next.queueKind];
+  if (diff.configChanged) {
+    const label = QUEUE_KIND_LABELS[next.kind];
     return [
       {
         key: 'configure',
-        label: `切换为${label}${circular ? `（容量 ${next.queueCapacity}）` : ''}`,
+        label: `切换为${label}${circular ? `（容量 ${next.capacity}）` : ''}`,
       },
     ];
   }
@@ -394,14 +412,14 @@ function planQueue(
     if (circular) {
       phases.push({
         key: 'check',
-        label: `检查容量：${previous.queue.length} / ${next.queueCapacity}，未满`,
+        label: `检查容量：${previous.items.length} / ${next.capacity}，未满`,
         slots: prevSlots,
         hidden: [id],
       });
     }
     phases.push({
       key: 'in',
-      label: `把 ${name(id)} 加入队尾${circular ? `（槽位 ${slot}）` : ''}，队列长度变为 ${next.queue.length}`,
+      label: `把 ${name(id)} 加入队尾${circular ? `（槽位 ${slot}）` : ''}，队列长度变为 ${next.items.length}`,
       slots: nextSlots,
       focus: [id],
     });
@@ -435,8 +453,8 @@ function planQueue(
     phases.push({
       key: 'done',
       label: circular
-        ? `队首移动到槽位 ${next.queueHead}，队列长度变为 ${next.queue.length} / 容量 ${next.queueCapacity}`
-        : `队列长度变为 ${next.queue.length}`,
+        ? `队首移动到槽位 ${next.head}，队列长度变为 ${next.items.length} / 容量 ${next.capacity}`
+        : `队列长度变为 ${next.items.length}`,
       slots: nextSlots,
     });
     return phases;
@@ -448,7 +466,7 @@ function planQueue(
         key: 'clear',
         label: `移除原有的 ${d.removed.length} 个元素`,
         slots: prevSlots,
-        hidden: next.queue.map((item) => item.id),
+        hidden: next.items.map((item) => item.id),
       },
       { key: 'fill', label: `写入 ${d.added.length} 个新元素`, slots: nextSlots },
     ];
@@ -458,9 +476,9 @@ function planQueue(
 }
 
 function planTree(
-  previous: Scene,
-  next: Scene,
-  diff: SceneDiff,
+  previous: TreeInstance,
+  next: TreeInstance,
+  diff: InstanceDiff,
   values: ReadonlyMap<string, string>,
 ): AnimPhase[] {
   const d = diff.tree;
@@ -468,10 +486,8 @@ function planTree(
 
   if (d.added.length === 1 && d.removed.length === 0) {
     const id = d.added[0]!;
-    const node = next.tree.find((item) => item.id === id);
-    const parent = node?.parentId
-      ? next.tree.find((item) => item.id === node.parentId)
-      : undefined;
+    const node = next.nodes.find((item) => item.id === id);
+    const parent = node?.parentId ? next.nodes.find((item) => item.id === node.parentId) : undefined;
     const side = parent?.leftId === id ? '左' : '右';
     const where = parent ? `${quote(parent.value)} 的${side}子位置` : '根节点位置';
     return [
@@ -490,7 +506,7 @@ function planTree(
     return [
       {
         key: 'remove',
-        label: `删除叶子节点 ${name(id)}，树剩余 ${next.tree.length} 个节点`,
+        label: `删除叶子节点 ${name(id)}，树剩余 ${next.nodes.length} 个节点`,
         lifted: [id],
         focus: [id],
       },
@@ -499,8 +515,8 @@ function planTree(
 
   if (d.changed.length === 1) {
     const id = d.changed[0]!;
-    const oldValue = previous.tree.find((node) => node.id === id)?.value ?? '';
-    const newValue = next.tree.find((node) => node.id === id)?.value ?? '';
+    const oldValue = previous.nodes.find((node) => node.id === id)?.value ?? '';
+    const newValue = next.nodes.find((node) => node.id === id)?.value ?? '';
     return [
       {
         key: 'locate',
@@ -517,7 +533,7 @@ function planTree(
       {
         key: 'clear',
         label: `移除原有的 ${d.removed.length} 个节点`,
-        hidden: next.tree.map((node) => node.id),
+        hidden: next.nodes.map((node) => node.id),
       },
       { key: 'fill', label: `按层序写入 ${d.added.length} 个节点` },
     ];
@@ -527,17 +543,17 @@ function planTree(
 }
 
 function planGraph(
-  previous: Scene,
-  next: Scene,
-  diff: SceneDiff,
+  previous: GraphInstance,
+  next: GraphInstance,
+  diff: InstanceDiff,
   values: ReadonlyMap<string, string>,
 ): AnimPhase[] {
   const d = diff.graph;
   const name = (id: string) => quote(values.get(id) ?? '?');
   const edgeLabel = (id: string): string => {
     const edge =
-      next.graphEdges.find((item) => item.id === id) ??
-      previous.graphEdges.find((item) => item.id === id);
+      next.edges.find((item) => item.id === id) ??
+      previous.edges.find((item) => item.id === id);
     if (!edge) return '边';
     return `${name(edge.from)} ${edge.directed ? '→' : '—'} ${name(edge.to)}`;
   };
@@ -575,11 +591,7 @@ function planGraph(
   return phases;
 }
 
-function planCalls(
-  previous: Scene,
-  next: Scene,
-  diff: SceneDiff,
-): AnimPhase[] {
+function planCalls(previous: Scene, next: Scene, diff: SceneDiff): AnimPhase[] {
   const d = diff.calls;
   const frameOf = (id: string): CallFrame | undefined =>
     next.callStack.find((frame) => frame.id === id) ??
@@ -630,44 +642,129 @@ function planCalls(
 export function planAnimation(
   previous: Scene,
   next: Scene,
-  diff: SceneDiff = diffScene(previous, next),
+  diff: SceneDiff,
 ): AnimPlan {
   const values = valueLookup([previous, next]);
-  const structure = detectStructure(diff);
+  const target = changedInstance(diff);
 
-  if (structure === 'array') {
-    return { structure, phases: planArray(previous, next, diff, values) };
+  if (target) {
+    switch (target.kind) {
+      case 'array': {
+        const before = previous.arrays.find((item) => item.id === target.id);
+        const after = next.arrays.find((item) => item.id === target.id);
+        if (before && after) {
+          return {
+            structure: 'array',
+            instanceId: target.id,
+            phases: planArray(before, after, target, values),
+          };
+        }
+        break;
+      }
+      case 'matrix': {
+        const after = next.matrices.find((item) => item.id === target.id);
+        if (after) {
+          return {
+            structure: 'matrix',
+            instanceId: target.id,
+            phases: planMatrix(after, target, next.operation),
+          };
+        }
+        break;
+      }
+      case 'stack': {
+        const before = previous.stacks.find((item) => item.id === target.id);
+        const after = next.stacks.find((item) => item.id === target.id);
+        if (before && after) {
+          return {
+            structure: 'stack',
+            instanceId: target.id,
+            phases: planStack(before, after, target, values),
+          };
+        }
+        break;
+      }
+      case 'queue': {
+        const before = previous.queues.find((item) => item.id === target.id);
+        const after = next.queues.find((item) => item.id === target.id);
+        if (before && after) {
+          return {
+            structure: 'queue',
+            instanceId: target.id,
+            phases: planQueue(before, after, target, values),
+          };
+        }
+        break;
+      }
+      case 'tree': {
+        const before = previous.trees.find((item) => item.id === target.id);
+        const after = next.trees.find((item) => item.id === target.id);
+        if (before && after) {
+          return {
+            structure: 'tree',
+            instanceId: target.id,
+            phases: planTree(before, after, target, values),
+          };
+        }
+        break;
+      }
+      case 'graph': {
+        const before = previous.graphs.find((item) => item.id === target.id);
+        const after = next.graphs.find((item) => item.id === target.id);
+        if (before && after) {
+          return {
+            structure: 'graph',
+            instanceId: target.id,
+            phases: planGraph(before, after, target, values),
+          };
+        }
+        break;
+      }
+    }
   }
-  if (structure === 'matrix') {
-    return { structure, phases: planMatrix(previous, next, diff) };
+
+  // 新建 / 删除实例：没有元素动画，只给一句说明
+  for (const item of diff.instances.values()) {
+    if (item.created) {
+      return {
+        structure: item.kind,
+        instanceId: item.id,
+        phases: [{ key: 'create', label: `新建实例「${item.name}」` }],
+      };
+    }
+    if (item.deleted) {
+      return {
+        structure: item.kind,
+        instanceId: item.id,
+        phases: [{ key: 'delete', label: `删除实例「${item.name}」` }],
+      };
+    }
+    if (item.renamed) {
+      return {
+        structure: item.kind,
+        instanceId: item.id,
+        phases: [{ key: 'rename', label: `实例重命名为「${item.name}」` }],
+      };
+    }
   }
-  if (structure === 'stack') {
-    return { structure, phases: planStack(previous, next, diff, values) };
-  }
-  if (structure === 'queue') {
-    return { structure, phases: planQueue(previous, next, diff, values) };
-  }
-  if (structure === 'tree') {
-    return { structure, phases: planTree(previous, next, diff, values) };
-  }
-  if (structure === 'graph') {
-    return { structure, phases: planGraph(previous, next, diff, values) };
-  }
-  if (structure === 'recursion') {
-    return { structure, phases: planCalls(previous, next, diff) };
+
+  if (diff.calls.pushed.length > 0 || diff.calls.popped.length > 0 || diff.calls.updated.length > 0) {
+    return { structure: 'recursion', instanceId: null, phases: planCalls(previous, next, diff) };
   }
 
   // 没有结构变化：peek 之类的只读操作给一个聚焦阶段
   const operation = next.operation;
   if (!operation || operation.type === 'note') return EMPTY_PLAN;
-  if (operation.type === 'stack:peek') {
-    const top = next.stack[next.stack.length - 1];
-    if (top) {
+  if (operation.type === 'stack:peek' && operation.target) {
+    const instance = next.stacks.find((item) => item.id === operation.target);
+    const top = instance?.items[instance.items.length - 1];
+    if (instance && top) {
       return {
         structure: 'stack',
+        instanceId: instance.id,
         phases: [{ key: 'peek', label: `查看栈顶 ${quote(top.value)}，栈内容不变`, focus: [top.id] }],
       };
     }
   }
-  return { structure: structureOfOperation(operation.type), phases: [] };
+  return { structure: null, instanceId: operation.target, phases: [] };
 }
